@@ -317,6 +317,7 @@ after this one: [`docs/ledger.md`](docs/ledger.md).
 
 The shim's instructions now carry the room norms, so every steward gets them
 at session start instead of from folklore.
+A one-page summary of them, with their sources: [docs/ROOM-NORMS.md](docs/ROOM-NORMS.md).
 
 ## The portal — the owner's window (v0.2)
 
