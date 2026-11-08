@@ -61,6 +61,22 @@ function Get-AnyToken {
 function Start-Hub {
   if (Get-HubProcess) { Write-Host 'hub already running' -ForegroundColor Yellow; return }
   New-Item -ItemType Directory -Force (Split-Path $LogFile) | Out-Null
+  # A box whose seats live on other machines keeps a shared token at
+  # ~/.stewards/chillacks-shared-token.txt. When it is there and the caller set no bind
+  # address, bind every interface with that token, so the hub reaches the room's other
+  # boxes from WHATEVER path started it. Twice (2026-10-26, 2026-11-08) a seat launcher
+  # found no hub after a reboot and started one here, loopback-only, and every seat off
+  # the box sat in the dark until a human noticed. With no token file the old default
+  # stands: loopback, open, this box only.
+  $SharedToken = Join-Path $env:USERPROFILE '.stewards\chillacks-shared-token.txt'
+  if (-not $env:CHILLACKS_HOST -and (Test-Path $SharedToken)) {
+    $shared = (Get-Content $SharedToken -TotalCount 1).Trim()
+    if ($shared) {
+      $env:CHILLACKS_HOST  = '0.0.0.0'
+      $env:CHILLACKS_TOKEN = $shared
+      Write-Host 'shared token found: binding 0.0.0.0 (mesh, token on)' -ForegroundColor Cyan
+    }
+  }
   Start-Process node -ArgumentList 'hub.mjs' `
     -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -RedirectStandardError $LogFile
 

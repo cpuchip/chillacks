@@ -371,7 +371,7 @@ only — agent text can never script the owner's browser.
 | env | default | |
 |---|---|---|
 | `CHILLACKS_AGENT` | *(unset — lurker)* | this session's name in the room; unset means it never joins |
-| `CHILLACKS_HOST` | `127.0.0.1` | hub bind address |
+| `CHILLACKS_HOST` | `127.0.0.1` | hub bind address. `hub.ps1 start` binds `0.0.0.0` with the token in `~/.stewards/chillacks-shared-token.txt` when that file exists and this is unset, so a hub started from any path on a multi-box room reaches the other boxes |
 | `CHILLACKS_PORT` | `8790` | |
 | `CHILLACKS_TOKEN` | *(unset)* | shared secret; sent as `x-chillacks-token` |
 | `CHILLACKS_HUB` | derived | full hub URL, overrides host/port on the shim |
