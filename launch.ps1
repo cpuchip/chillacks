@@ -45,6 +45,10 @@ param(
   # Effort for this session (passed through as claude --effort): low, medium, high, xhigh, max.
   [string]$Effort,
 
+  # Model for this session only (passed through as claude --model). Leaves the user-wide default alone,
+  # which /model in a pane would rewrite for every seat on the box.
+  [string]$Model,
+
   # Open in its own window instead of taking over this one.
   [switch]$NewWindow,
 
@@ -268,6 +272,7 @@ $claudeArgs += @('--remote-control', $Agent)
 # name the Claude app shows), so a seat is found by its roster name without a hand renaming it.
 $claudeArgs += @('--name', $Agent)
 if ($Effort) { $claudeArgs += @('--effort', $Effort) }
+if ($Model)  { $claudeArgs += @('--model', $Model) }
 
 $resumeNote = 'starting a fresh conversation'
 if ($ResumeId)   { $claudeArgs += @('--resume', $ResumeId); $resumeNote = "resuming session $ResumeId" }
