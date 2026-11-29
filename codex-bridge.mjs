@@ -92,11 +92,20 @@ function* rolloutFiles(root) {
 function safeList(p) { try { return fs.readdirSync(p); } catch { return []; } }
 function sessionMeta(file) {
   try {
+    // The first line carries the session's base instructions and has grown past 20 KB (22,202 bytes on
+    // codex 0.172), so a fixed 8 KB read cut it mid-JSON and every new session went unseen. Read to the newline.
     const fd = fs.openSync(file, "r");
-    const buf = Buffer.alloc(8192);
-    const n = fs.readSync(fd, buf, 0, 8192, 0);
+    const chunk = Buffer.alloc(65536);
+    let text = "";
+    for (let pos = 0; pos < 4 * 1024 * 1024; ) {
+      const n = fs.readSync(fd, chunk, 0, chunk.length, pos);
+      if (n <= 0) break;
+      text += chunk.toString("utf8", 0, n);
+      pos += n;
+      if (text.includes("\n")) break;
+    }
     fs.closeSync(fd);
-    const first = buf.toString("utf8", 0, n).split("\n")[0];
+    const first = text.split("\n")[0];
     const j = JSON.parse(first);
     return j.type === "session_meta" ? j.payload : null;
   } catch {
