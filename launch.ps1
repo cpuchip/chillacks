@@ -59,6 +59,11 @@ param(
   # Skip the --dangerously-skip-permissions flag (on by default for stewards).
   [switch]$Supervised,
 
+  # Start the seat WITHOUT the development channel: channel.mjs runs speak-only and the seat
+  # starts watch.mjs itself (its first prompt says so, and so does a start hook that reads
+  # CHILLACKS_WATCH). There is no dev-channels warning to accept on this path.
+  [switch]$NoChannel,
+
   # Answer yes to the safety prompts. Needed to run this non-interactively.
   [switch]$Force,
 
@@ -262,7 +267,8 @@ if (-not $token) {
 }
 
 # --- launch ---------------------------------------------------------------
-$claudeArgs = @('--dangerously-load-development-channels', 'server:chillacks')
+$claudeArgs = @()   # built up below; an `if` that yields an empty array would hand back $null
+if (-not $NoChannel) { $claudeArgs += @('--dangerously-load-development-channels', 'server:chillacks') }
 if (-not $Supervised) { $claudeArgs += '--dangerously-skip-permissions' }
 # Remote Control under the seat's name, from the start: a seat only appears in the Claude app's
 # session list when it is launched with the flag (toggling /rc inside a running session says
@@ -301,6 +307,14 @@ if (($Mint -and -not $NoBrief) -or $Brief) {
   $firstPrompt = ($lines -join "`n")
 }
 
+# No channel: the seat hears the room only through the watcher it starts, and a start hook's text is
+# read only when a turn happens, so the first prompt always carries the instruction on this path.
+$watchPath = (Join-Path $PSScriptRoot 'watch.mjs').Replace('\', '/')
+if ($NoChannel) {
+  $ear = "Before anything else, start your room listener: with the Bash tool, run_in_background true, run: node $watchPath   Start it again whenever a notice says it exited (a second start is safe). Until it runs you are absent from the room."
+  $firstPrompt = if ($firstPrompt) { "$ear`n$firstPrompt" } else { "$ear Then carry on with what you were doing, or wait for the room." }
+}
+
 Write-Host ''
 Write-Host "agent    $Agent"        -ForegroundColor Cyan
 Write-Host "cwd      $WorkDir"
@@ -329,8 +343,12 @@ if ($DryRun) {
   exit 0
 }
 
-Write-Host 'Accept the dev-channels warning and the MCP consent prompt when they appear.'
-Write-Host 'Then ask the session "is the channel working?" to verify with chillacks_selftest.'
+if ($NoChannel) {
+  Write-Host 'No channel on this launch: the seat starts its own listener (watch.mjs) on its first turn.'
+} else {
+  Write-Host 'Accept the dev-channels warning and the MCP consent prompt when they appear.'
+  Write-Host 'Then ask the session "is the channel working?" to verify with chillacks_selftest.'
+}
 Write-Host ''
 
 # A seat launched from inside another Claude Code session inherits that session's
@@ -346,7 +364,8 @@ if ($NewWindow) {
   # on inheritance from a Start-Process that has already returned.
   $tokenLine = if ($token) { "`$env:CHILLACKS_TOKEN='$token'; " } else { '' }
   $promptArg = if ($firstPrompt) { " '" + ($firstPrompt -replace "'", "''") + "'" } else { '' }
-  $cmd = "$scrub`$env:CHILLACKS_AGENT='$Agent'; $tokenLine" +
+  $earLine = if ($NoChannel) { "`$env:CHILLACKS_SPEAK_ONLY='1'; `$env:CHILLACKS_WATCH='$watchPath'; " } else { '' }
+  $cmd = "$scrub`$env:CHILLACKS_AGENT='$Agent'; $tokenLine$earLine" +
          "Set-Location '$WorkDir'; claude $($claudeArgs -join ' ')$promptArg"
   Start-Process pwsh -ArgumentList '-NoExit', '-Command', $cmd
   Write-Host "launched '$Agent' in a new window" -ForegroundColor Green
@@ -354,6 +373,7 @@ if ($NewWindow) {
   Invoke-Expression $scrub
   $env:CHILLACKS_AGENT = $Agent
   if ($token) { $env:CHILLACKS_TOKEN = $token }
+  if ($NoChannel) { $env:CHILLACKS_SPEAK_ONLY = '1'; $env:CHILLACKS_WATCH = $watchPath }
   Set-Location $WorkDir
   if ($firstPrompt) { & claude @claudeArgs $firstPrompt } else { & claude @claudeArgs }
 }
