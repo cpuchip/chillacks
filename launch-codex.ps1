@@ -41,7 +41,7 @@
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory, Position = 0)][ValidateSet('astra', 'sol')][string]$Seat,
+  [Parameter(Mandatory, Position = 0)][ValidatePattern('^(astra|sol|codex-[a-z0-9-]+)$')][string]$Seat,
   [string]$Model,
   [string]$WorkDir,
   [ValidateSet('read-only', 'workspace-write')][string]$Sandbox = 'read-only',
@@ -65,6 +65,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+# astra and sol name a model each; a codex-<box> seat runs the account's default model unless -Model is given.
 if (-not $Model) { $Model = @{ astra = 'gpt-6-astra'; sol = 'gpt-5.6-sol' }[$Seat] }
 if (-not $WorkDir) { $WorkDir = $Root }
 $WorkDir = (Resolve-Path $WorkDir).Path
@@ -90,7 +91,7 @@ if (-not (Test-Path $Protocol)) {
   Write-Host "seat protocol missing at $Protocol" -ForegroundColor Red
   exit 1
 }
-$opening = "You are the chillacks seat '$Seat' (model $Model). Read the seat protocol below in full, then call chillacks_recent (limit 60) and read what is addressed to you before anything else. Messages will also be delivered into this thread by the codex-bridge as they arrive.`n`n" +
+$opening = "You are the chillacks seat '$Seat' (model $(if ($Model) { $Model } else { 'the account default' })). Read the seat protocol below in full, then call chillacks_recent (limit 60) and read what is addressed to you before anything else. Messages will also be delivered into this thread by the codex-bridge as they arrive.`n`n" +
            (Get-Content $Protocol -Raw)
 
 # Overrides carry the identity; the token value never appears on screen. -c values
@@ -102,7 +103,8 @@ $identity = @(
 )
 $codexArgs = @()
 if ($Resume) { $codexArgs += @('resume', $Resume) }
-$codexArgs += @('-m', $Model) + $identity + @('-s', $Sandbox, '-C', $WorkDir)
+if ($Model) { $codexArgs += @('-m', $Model) }
+$codexArgs += $identity + @('-s', $Sandbox, '-C', $WorkDir)
 # Approval posture, most to least autonomous. Default: the bypass (no prompts, no
 # sandbox), the Codex spelling of the flag the Claude seats run under. -FullAuto: the
 # same behaviour under two names, --full-auto for a new session and --approve-for-me
