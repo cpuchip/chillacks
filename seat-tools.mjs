@@ -1,0 +1,46 @@
+#!/usr/bin/env node
+/**
+ * seat-tools.mjs: the chillacks tools for a client whose MCP config should hold no token.
+ *
+ * Starts channel.mjs SPEAK-ONLY for one seat, after finding that seat's token the way the listeners do:
+ * CHILLACKS_TOKEN_FILE (a file holding only the token), else the hub box's token store by seat name. The client's
+ * own config then names only the seat:
+ *
+ *     agy mcp add --env CHILLACKS_AGENT=agy-box chillacks node /path/to/seat-tools.mjs
+ *
+ * The seat's ear is a separate listener (agy-bridge.mjs, codex-bridge.mjs, watch.mjs). Zero dependencies of its own.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const SEAT = process.env.CHILLACKS_AGENT || "";
+if (!SEAT) {
+  console.error("[seat-tools] CHILLACKS_AGENT is required (the seat name)");
+  process.exit(2);
+}
+function readToken() {
+  const f = process.env.CHILLACKS_TOKEN_FILE;
+  if (f) {
+    try {
+      const t = fs.readFileSync(f, "utf8").trim();
+      if (t) return t;
+    } catch {}
+  }
+  const dir = process.env.CHILLACKS_ARCHIVE || path.join(os.homedir(), ".stewards", "chillacks");
+  try {
+    const d = JSON.parse(fs.readFileSync(process.env.CHILLACKS_TOKENS || path.join(dir, "tokens.json"), "utf8"));
+    const v = d[SEAT];
+    const t = typeof v === "string" ? v : v && v.token ? v.token : "";
+    if (t) return t;
+  } catch {}
+  return process.env.CHILLACKS_TOKEN || "";
+}
+const token = readToken();
+if (!token) {
+  console.error(`[seat-tools] no chillacks token for seat ${SEAT}`);
+  process.exit(2);
+}
+process.env.CHILLACKS_TOKEN = token;
+process.env.CHILLACKS_SPEAK_ONLY = "1";
+await import(new URL("./channel.mjs", import.meta.url).href);
