@@ -32,6 +32,13 @@ function readToken() {
     }
     return t;
   }
+  // Several seats of one client can share a user (two agy seats on one box): the client's MCP config is per user,
+  // so it names no seat, and each seat's name arrives in the environment its bridge sets. The token then comes
+  // from that seat's own folder by convention.
+  try {
+    const t = fs.readFileSync(path.join(os.homedir(), ".stewards", SEAT, "chillacks.token"), "utf8").trim();
+    if (t) return t;
+  } catch {}
   const dir = process.env.CHILLACKS_ARCHIVE || path.join(os.homedir(), ".stewards", "chillacks");
   try {
     const d = JSON.parse(fs.readFileSync(process.env.CHILLACKS_TOKENS || path.join(dir, "tokens.json"), "utf8"));
