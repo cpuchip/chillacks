@@ -95,16 +95,21 @@ function sessionMeta(file) {
     // The first line carries the session's base instructions and has grown past 20 KB (22,202 bytes on
     // codex 0.172), so a fixed 8 KB read cut it mid-JSON and every new session went unseen. Read to the newline.
     const fd = fs.openSync(file, "r");
-    const chunk = Buffer.alloc(65536);
-    let text = "";
-    for (let pos = 0; pos < 4 * 1024 * 1024; ) {
-      const n = fs.readSync(fd, chunk, 0, chunk.length, pos);
-      if (n <= 0) break;
-      text += chunk.toString("utf8", 0, n);
-      pos += n;
-      if (text.includes("\n")) break;
+    const parts = [];
+    try {
+      const chunk = Buffer.alloc(65536);
+      for (let pos = 0; pos < 4 * 1024 * 1024; ) {
+        const n = fs.readSync(fd, chunk, 0, chunk.length, pos);
+        if (n <= 0) break;
+        const nl = chunk.subarray(0, n).indexOf(10);
+        parts.push(Buffer.from(chunk.subarray(0, nl === -1 ? n : nl)));
+        pos += n;
+        if (nl !== -1) break;
+      }
+    } finally {
+      fs.closeSync(fd);
     }
-    fs.closeSync(fd);
+    const text = Buffer.concat(parts).toString("utf8"); // decoded once, so a character split across reads survives
     const first = text.split("\n")[0];
     const j = JSON.parse(first);
     return j.type === "session_meta" ? j.payload : null;
@@ -189,9 +194,11 @@ async function drain(thread) {
 }
 
 function render(msg) {
-  const scope = msg.to ? (msg.kind === "ack" ? "ack" : "DM") : msg.channel ? `#${msg.channel}` : "room";
+  const label = (x) => String(x ?? "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || "unnamed";
+  const num = (n) => (Number.isSafeInteger(Number(n)) ? String(Number(n)) : "0");
+  const scope = msg.to ? (msg.kind === "ack" ? "ack" : "DM") : msg.channel ? `#${label(msg.channel)}` : "room";
   return (
-    `[chillacks ${scope}] from ${msg.from} (msg #${msg.id}${msg.ref ? `, ref #${msg.ref}` : ""}): ${msg.text}\n\n` +
+    `[chillacks ${scope}] from ${label(msg.from)} (msg #${num(msg.id)}${msg.ref ? `, ref #${num(msg.ref)}` : ""}): ${msg.text}\n\n` +
     `(Delivered by the codex-bridge. You are the chillacks seat "${SEAT}". Read it, do what it asks within your brief and the seat protocol, ` +
     `and reply with chillacks_send to the sender; silence is acknowledgement between seats unless a reply is asked for.)`
   );

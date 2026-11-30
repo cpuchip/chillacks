@@ -222,7 +222,9 @@ function loadBudgets() {
 }
 loadBudgets();
 
-const normChannel = (s) => String(s || "").toLowerCase().replace(/^#/, "").trim();
+// A channel name is letters, digits, underscore, dot and hyphen. It is printed into the header a listener hands
+// its session, so anything else (a line break, a bracket) is dropped here as well as in the listeners.
+const normChannel = (s) => String(s || "").toLowerCase().replace(/^#/, "").replace(/[^a-z0-9_.-]/g, "").slice(0, 64);
 
 /** @name tokens that match a KNOWN agent (roster or token file). A mention
  *  reaches across channel boundaries; an unknown @word is just prose. */

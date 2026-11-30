@@ -20,12 +20,17 @@ if (!SEAT) {
   process.exit(2);
 }
 function readToken() {
+  // A token file that was named and cannot be read is fatal: falling through would pick up a token inherited
+  // from whoever launched this process, and the hub would then accept this seat's words as that seat's.
   const f = process.env.CHILLACKS_TOKEN_FILE;
   if (f) {
-    try {
-      const t = fs.readFileSync(f, "utf8").trim();
-      if (t) return t;
-    } catch {}
+    let t = "";
+    try { t = fs.readFileSync(f, "utf8").trim(); } catch {}
+    if (!t) {
+      console.error(`CHILLACKS_TOKEN_FILE is set and holds no readable token (${f}); refusing to fall back to another token`);
+      process.exit(2);
+    }
+    return t;
   }
   const dir = process.env.CHILLACKS_ARCHIVE || path.join(os.homedir(), ".stewards", "chillacks");
   try {
