@@ -17,13 +17,16 @@
  * Environment: CHILLACKS_AGENT (the seat), CHILLACKS_HUB, CHILLACKS_TOKEN_FILE or the token store or
  * CHILLACKS_TOKEN; AGY_BIN (default agy), AGY_MODEL, AGY_CWD (default the current directory), AGY_ARGS (extra flags,
  * space separated, for example --dangerously-skip-permissions), AGY_INTRO_FILE (a text file sent as the first turn of
- * a new conversation). Logs to stderr; the conversation id is kept in <archive>/logs/agy-<seat>.json. Zero dependencies.
+ * a new conversation), AGY_FALLBACK_MODEL (when a turn ends with agy's "Third-party quota reached", the Claude bucket
+ * is empty: agy restarts on this model, the turn is tried again, and agy returns to AGY_MODEL once the named reset
+ * time has passed and it is idle). Logs to stderr; the conversation id is kept in <archive>/logs/agy-<seat>.json. Zero dependencies.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { label, num } from "./frame.mjs";
+import { quotaResetMs } from "./agy-quota.mjs";
 
 const SEAT = process.env.CHILLACKS_AGENT || "";
 if (!SEAT) {
@@ -98,10 +101,32 @@ let starts = 0;
 let introSent = false;
 let inFlight = null; // the text of the turn that is running, kept so a crash does not lose it
 const queue = [];
+const PRIMARY = process.env.AGY_MODEL || "";
+const FALLBACK = process.env.AGY_FALLBACK_MODEL || "";
+let fallbackUntil = 0; // while now is before this, agy runs on FALLBACK
+let runningModel = "";
+const modelNow = () => (FALLBACK && Date.now() < fallbackUntil ? FALLBACK : PRIMARY);
+// A finished turn whose error is the Claude quota: note the reset and report true when agy must move to FALLBACK.
+function quotaHit(text) {
+  const ms = quotaResetMs(text);
+  if (ms === null || !FALLBACK || runningModel === FALLBACK) return false;
+  fallbackUntil = Date.now() + ms;
+  log(`quota reached on ${runningModel || "the default model"}; moving to ${FALLBACK} until ${new Date(fallbackUntil).toISOString()}`);
+  return true;
+}
+// Back to PRIMARY once the reset has passed, only between turns.
+function maybeReturn() {
+  if (!agy || busy || !FALLBACK || runningModel !== FALLBACK || Date.now() < fallbackUntil) return;
+  log(`quota reset passed; moving back to ${PRIMARY || "the default model"}`);
+  starts = 0;
+  agy.kill();
+}
+setInterval(maybeReturn, 60_000).unref();
 
 function startAgy() {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
-  if (process.env.AGY_MODEL) args.push("--model", process.env.AGY_MODEL);
+  runningModel = modelNow();
+  if (runningModel) args.push("--model", runningModel);
   if (process.env.AGY_ARGS) args.push(...process.env.AGY_ARGS.split(/\s+/).filter(Boolean));
   if (conversation) args.push("--conversation", conversation);
   args.push("-p=");
@@ -138,10 +163,20 @@ function startAgy() {
       } else if (e.event === "result") {
         const r = e.result || {};
         log(`turn ${r.status || "?"} in ${Math.round(r.duration_seconds || 0)} s${r.error ? `: ${String(r.error).slice(0, 200)}` : ""}`);
+        if (r.error && quotaHit(r.error)) {
+          // the turn never ran: keep it, and restart on FALLBACK (agy usually exits after this error by itself)
+          if (inFlight !== null) queue.unshift(inFlight);
+          inFlight = null;
+          busy = false;
+          starts = 0;
+          if (agy === child) child.kill();
+          return;
+        }
         busy = false;
         inFlight = null;
         starts = 0; // a finished turn is what proves agy healthy; only then does the restart backoff reset
         writeState({ conversation });
+        if (FALLBACK && runningModel === FALLBACK && Date.now() >= fallbackUntil) { maybeReturn(); return; }
         pump();
       }
     }
