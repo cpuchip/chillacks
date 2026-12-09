@@ -19,6 +19,7 @@
  * ORB_CWD (default the current directory), ORB_SESSION_ID (default chillacks-<seat>), ORB_INTRO_FILE (a text file sent
  * as the first turn of a new session). Logs to stderr; state is kept in <archive>/logs/orb-<seat>.json. Zero
  * dependencies.
+ * Each finished turn is also written for the portal's seat page (writeTurn below; ORB_SEAT_LOG_DIR).
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -36,6 +37,45 @@ export function render(m, seat = process.env.CHILLACKS_AGENT || "") {
     `acknowledgement between seats unless a reply is asked for.)\n\n` +
     `[chillacks ${scope}] from ${label(m.from)} (msg #${num(m.id)}${m.ref ? `, ref #${num(m.ref)}` : ""}):\n${m.text}`
   );
+}
+
+/** Shortens a string to n characters, saying how much was cut. */
+export function cap(s, n) {
+  s = String(s ?? "");
+  return s.length > n ? `${s.slice(0, n)}\n[... ${s.length - n} more characters cut]` : s;
+}
+
+/** The text of a tool result: pi's results are { content: [{ type: "text", text }], details }. */
+export function resultText(r) {
+  if (r == null) return "";
+  if (typeof r === "string") return r;
+  if (Array.isArray(r.content)) return r.content.map((c) => (c.type === "text" ? c.text : `[${c.type}]`)).join("\n");
+  return JSON.stringify(r);
+}
+
+/**
+ * Writes one turn record for the portal's seat page (T293). Layout under DIR (default <archive>/seats/<seat>/):
+ *   turns/<YYYY-MM-DD>/<HHMMSS>Z-<turn id>.json   the whole record (createOrbRunner's onTurn shape, v 1)
+ *   index.jsonl                                    one line per turn, appended after the record file is in place
+ * Each record file is written to a temporary name and renamed, so a reader never sees half a record.
+ */
+export function writeTurn(dir, rec) {
+  const ended = rec.ended || new Date().toISOString();
+  const day = ended.slice(0, 10);
+  const stamp = ended.slice(11, 19).replace(/:/g, "") + "Z";
+  const safe = String(rec.turn).replace(/[^A-Za-z0-9._-]/g, "_");
+  const rel = `turns/${day}/${stamp}-${safe}.json`;
+  const file = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(rec, null, 1));
+  fs.renameSync(`${file}.tmp`, file);
+  const tools = rec.steps.filter((s) => s.tool);
+  fs.appendFileSync(path.join(dir, "index.jsonl"), JSON.stringify({
+    v: 1, file: rel, seat: rec.seat, turn: rec.turn, msg_id: rec.msg.id ?? null, from: rec.msg.from ?? null,
+    started: rec.started, ended, outcome: rec.outcome, tools: tools.length,
+    tool_errors: tools.filter((s) => s.isError).length, reply: cap(rec.reply, 200),
+  }) + "\n");
+  return rel;
 }
 
 /** Splits a byte stream into JSONL records on LF only (orb's framing: U+2028 inside a string is not a boundary). */
@@ -67,10 +107,12 @@ export function createOrbRunner({
   log = () => {},
   spawnChild = null,
   restartMs = 2000,
+  seat = "",
+  onTurn = null,
 }) {
   const queue = [];
   let child = null;
-  let current = null; // { id, text, tools }
+  let current = null; // { id, text, meta, tools, steps, started }
   let stopped = false;
   let starts = 0;
   let seq = 0;
@@ -83,9 +125,26 @@ export function createOrbRunner({
     return a.concat(extraArgs);
   }
 
+  // One record per turn for the portal's seat page (T293): what was delivered, each tool call with its result,
+  // what the model said, and how the turn ended. Fields are capped so one runaway tool cannot bloat the log.
+  function finish(outcome) {
+    if (!onTurn || !current) return;
+    const says = current.steps.filter((s) => s.say !== undefined);
+    try {
+      onTurn({
+        v: 1, seat, turn: current.id, msg: current.meta || {}, session: sessionId,
+        started: current.started, ended: new Date().toISOString(), outcome,
+        prompt: cap(current.text, 20000), steps: current.steps,
+        reply: says.length ? says[says.length - 1].say : "",
+      });
+    } catch (e) {
+      log(`turn record not written: ${e.message}`);
+    }
+  }
+
   function next() {
     if (!child || current || !queue.length) return;
-    current = { ...queue.shift(), tools: 0 };
+    current = { ...queue.shift(), tools: 0, steps: [], started: new Date().toISOString() };
     const cmd = { id: current.id, type: "prompt", message: current.text };
     try {
       child.stdin.write(JSON.stringify(cmd) + "\n");
@@ -98,6 +157,7 @@ export function createOrbRunner({
   function settle(why) {
     if (!current) return;
     log(`turn ${current.id} ${why} (${current.tools} tool call(s))`);
+    finish(why);
     current = null;
     next();
   }
@@ -113,8 +173,24 @@ export function createOrbRunner({
       }
       return;
     }
-    if (e.type === "tool_execution_start" && current) current.tools++;
-    else if (e.type === "agent_settled") settle("settled");
+    if (e.type === "tool_execution_start" && current) {
+      current.tools++;
+      current.steps.push({ tool: e.toolName, call: e.toolCallId, args: cap(JSON.stringify(e.args ?? null), 2000) });
+    } else if (e.type === "tool_execution_end" && current) {
+      const s = current.steps.find((x) => x.call === e.toolCallId && x.result === undefined);
+      if (s) {
+        s.result = cap(resultText(e.result), 4000);
+        s.isError = Boolean(e.isError);
+        if (e.durationMs !== undefined) s.ms = e.durationMs;
+      }
+    } else if (e.type === "message_end" && current && e.message && e.message.role === "assistant") {
+      for (const b of Array.isArray(e.message.content) ? e.message.content : []) {
+        if (b.type === "thinking" && b.thinking) current.steps.push({ thought: cap(b.thinking, 4000) });
+        else if (b.type === "text" && b.text) current.steps.push({ say: cap(b.text, 8000) });
+      }
+    } else if (e.type === "compaction_end" && current) {
+      current.steps.push({ compaction: e.aborted ? "aborted" : e.errorMessage ? `failed: ${e.errorMessage}` : "done" });
+    } else if (e.type === "agent_settled") settle("settled");
     else if (e.type === "extension_ui_request") {
       // No one is at a terminal: refuse whatever an extension asks the user, so the turn cannot hang on it.
       try { child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: e.id, cancelled: true }) + "\n"); } catch {}
@@ -136,8 +212,14 @@ export function createOrbRunner({
       gone = true;
       if (child === c) child = null;
       if (current) {
-        if (current.tools === 0) { queue.unshift({ id: current.id, text: current.text }); log(`turn ${current.id} re-queued (no tool ran)`); }
-        else log(`turn ${current.id} dropped after ${current.tools} tool call(s): orb ended mid-turn`);
+        if (current.tools === 0) {
+          queue.unshift({ id: current.id, text: current.text, meta: current.meta });
+          log(`turn ${current.id} re-queued (no tool ran)`);
+          finish(`re-queued: orb ended (${why}) before any tool ran`);
+        } else {
+          log(`turn ${current.id} dropped after ${current.tools} tool call(s): orb ended mid-turn`);
+          finish(`dropped: orb ended (${why}) after ${current.tools} tool call(s)`);
+        }
         current = null;
       }
       if (stopped) return;
@@ -163,8 +245,8 @@ export function createOrbRunner({
       stopped = true;
       if (child) try { child.stdin.end(); } catch {}
     },
-    enqueue(text, id = `chillacks-${++seq}`) {
-      queue.push({ id, text });
+    enqueue(text, id = `chillacks-${++seq}`, meta = {}) {
+      queue.push({ id, text, meta });
       next();
     },
     get starts() { return starts; },
@@ -248,6 +330,11 @@ function main() {
     introSent: Boolean(state.introSent),
     onState: writeState,
     log,
+    seat: SEAT,
+    // ORB_SEAT_LOG_DIR: where the portal's seat page reads (a container mounts the hub box's
+    // <archive>/seats/<seat> there); unset, <archive>/seats/<seat>; "off" writes nothing.
+    onTurn: process.env.ORB_SEAT_LOG_DIR === "off" ? null : (rec) =>
+      writeTurn(process.env.ORB_SEAT_LOG_DIR || path.join(ARCHIVE, "seats", SEAT), rec),
   });
   setInterval(() => writeState(), BEAT_MS).unref();
 
@@ -275,7 +362,7 @@ function main() {
           let m;
           try { m = JSON.parse(line.slice(6)); } catch { continue; }
           if (m.kind === "ack") continue; // acks never wake a seat
-          runner.enqueue(render(m, SEAT), `chillacks-${m.id}`);
+          runner.enqueue(render(m, SEAT), `chillacks-${m.id}`, { id: m.id, from: m.from, to: m.to || null, channel: m.channel || null, ts: m.ts || null });
           log(`queued #${m.id} from ${m.from} (${runner.queueLength} waiting${runner.busy ? ", a turn is running" : ""})`);
         }
       }
