@@ -54,6 +54,12 @@ export function resultText(r) {
   return JSON.stringify(r);
 }
 
+// The intro belongs to an orb session: a fresh ORB_SESSION_ID starts with no charter, so it gets the intro again.
+// A state file from before introSession was kept does not say which session had it, so the intro is sent once more.
+export function introSentFor(state, session) {
+  return Boolean(state && state.introSent && state.introSession === session);
+}
+
 /**
  * Writes one turn record for the portal's seat page (T293). Layout under DIR (default <archive>/seats/<seat>/):
  *   turns/<YYYY-MM-DD>/<HHMMSS>Z-<turn id>.json   the whole record (createOrbRunner's onTurn shape, v 1)
@@ -248,7 +254,7 @@ export function createOrbRunner({
       if (t) {
         queue.unshift({ id: `intro-${Date.now()}`, text: t });
         sentIntro = true;
-        onState({ introSent: true });
+        onState({ introSent: true, introSession: sessionId });
       }
     }
     next();
@@ -334,15 +340,16 @@ function main() {
   }
   writeState();
 
+  const SESSION = process.env.ORB_SESSION_ID || `chillacks-${SEAT}`;
   const runner = createOrbRunner({
     bin: process.env.ORB_BIN || "orb",
     model: process.env.ORB_MODEL || "",
     thinking: process.env.ORB_THINKING || "",
     extraArgs: process.env.ORB_ARGS ? process.env.ORB_ARGS.split(/\s+/).filter(Boolean) : [],
-    sessionId: process.env.ORB_SESSION_ID || `chillacks-${SEAT}`,
+    sessionId: SESSION,
     cwd: process.env.ORB_CWD || process.cwd(),
     introFile: process.env.ORB_INTRO_FILE || "",
-    introSent: Boolean(state.introSent),
+    introSent: introSentFor(state, SESSION),
     onState: writeState,
     log,
     seat: SEAT,

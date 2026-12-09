@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cap, createOrbRunner, lineSplitter, render, writeTurn } from "./orb-bridge.mjs";
+import { cap, createOrbRunner, introSentFor, lineSplitter, render, writeTurn } from "./orb-bridge.mjs";
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail = "") => {
@@ -109,7 +109,7 @@ function fakeOrb() {
   r.start();
   await tick();
   check("the intro is the first turn", f.kids[0].sent.length === 1 && f.kids[0].sent[0].message === "hello seat", JSON.stringify(f.kids[0].sent));
-  check("the intro is recorded as sent", states.some((s) => s.introSent === true));
+  check("the intro is recorded as sent, for its session", states.some((s) => s.introSent === true && s.introSession === "s4"), JSON.stringify(states));
   r.stop();
   const g = fakeOrb();
   const r2 = createOrbRunner({ sessionId: "s4", spawnChild: g.spawnChild, introFile: intro, introSent: true });
@@ -242,6 +242,14 @@ function fakeOrb() {
   await tick();
   check("a compaction in a turn that ran a tool settles it", c.sent.length === 3 && outs[2] === "settled", JSON.stringify(outs));
   r.stop();
+}
+
+// 11. The intro is per orb session: a fresh session id gets it again; a state file without introSession resends once.
+{
+  check("the same session that had the intro does not get it again", introSentFor({ introSent: true, introSession: "t289-r1" }, "t289-r1") === true);
+  check("a fresh session gets the intro", introSentFor({ introSent: true, introSession: "t289-r1" }, "t289-r4") === false);
+  check("an older state file without introSession sends it once more", introSentFor({ introSent: true }, "t289-r1") === false);
+  check("no state, no intro sent yet", introSentFor({}, "s") === false && introSentFor(null, "s") === false);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
