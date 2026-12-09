@@ -118,6 +118,15 @@ function fakeOrb() {
   await tick();
   check("a resumed session gets no second intro", g.kids[0].sent.length === 1 && g.kids[0].sent[0].id === "m2");
   r2.stop();
+  // A missing intro file is not recorded as sent, so the next start can still deliver it.
+  const missStates = [];
+  const h = fakeOrb();
+  const r3 = createOrbRunner({ sessionId: "s4b", spawnChild: h.spawnChild, introFile: path.join(dir, "absent.txt"), onState: (s) => missStates.push(s), log: () => {} });
+  r3.enqueue("room message", "m3");
+  r3.start();
+  await tick();
+  check("a missing intro is not recorded as sent", !missStates.some((s) => s.introSent === true) && h.kids[0].sent[0].id === "m3", JSON.stringify(missStates));
+  r3.stop();
   fs.rmSync(dir, { recursive: true, force: true });
 }
 

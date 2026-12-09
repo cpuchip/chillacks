@@ -232,9 +232,12 @@ export function createOrbRunner({
     if (!sentIntro && introFile) {
       let t = "";
       try { t = fs.readFileSync(introFile, "utf8").trim(); } catch (err) { log(`intro unreadable: ${err.message}`); }
-      if (t) queue.unshift({ id: `intro-${Date.now()}`, text: t });
-      sentIntro = true;
-      onState({ introSent: true });
+      // An unreadable or empty intro stays unsent, so the next start tries it again.
+      if (t) {
+        queue.unshift({ id: `intro-${Date.now()}`, text: t });
+        sentIntro = true;
+        onState({ introSent: true });
+      }
     }
     next();
   }
