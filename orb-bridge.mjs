@@ -10,7 +10,8 @@
  *
  * then waits for `agent_settled` before sending the next. orb answers through the chillacks tools, which it gets from
  * its own MCP config (seat-tools.mjs). When orb exits, the bridge starts it again on the same session; a turn that had
- * not run a tool yet is sent again, one that had is not (its effects may already be in the room).
+ * not run a tool yet is sent again, one that had is not (its effects may already be in the room). A turn that orb
+ * settles right after compacting the session, with no tool run and no reply, is sent once more.
  *
  *   CHILLACKS_AGENT=orb-box ORB_MODEL=local/qwen4 node orb-bridge.mjs
  *
@@ -190,8 +191,19 @@ export function createOrbRunner({
       }
     } else if (e.type === "compaction_end" && current) {
       current.steps.push({ compaction: e.aborted ? "aborted" : e.errorMessage ? `failed: ${e.errorMessage}` : "done" });
-    } else if (e.type === "agent_settled") settle("settled");
-    else if (e.type === "extension_ui_request") {
+    } else if (e.type === "agent_settled") {
+      // orb can compact the session and settle without going on: the message was read but nothing was done.
+      // Deliver it once more (the compacted session has room now); a second such end settles as usual.
+      if (current && !current.retried && current.tools === 0 && current.steps.some((s) => s.compaction === "done")
+        && !current.steps.some((s) => s.say !== undefined)) {
+        log(`turn ${current.id} re-queued (a compaction ended it before any tool ran or reply)`);
+        finish("re-queued: a compaction ended the turn before any tool ran or reply");
+        queue.unshift({ id: current.id, text: current.text, meta: current.meta, retried: true });
+        current = null;
+        return next();
+      }
+      settle("settled");
+    } else if (e.type === "extension_ui_request") {
       // No one is at a terminal: refuse whatever an extension asks the user, so the turn cannot hang on it.
       try { child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: e.id, cancelled: true }) + "\n"); } catch {}
     }

@@ -215,5 +215,34 @@ function fakeOrb() {
   check("cap keeps short text and says how much it cut", cap("abc", 5) === "abc" && cap("abcdef", 3).startsWith("abc\n[... 3 more"));
 }
 
+// 10. A turn that orb settles right after a compaction, with no tool and no reply, is sent once more; a second
+//     such end settles, and a compaction in a turn that did work does not resend it.
+{
+  const f = fakeOrb();
+  const outs = [];
+  const r = createOrbRunner({ sessionId: "s10", spawnChild: f.spawnChild, log: () => {}, onTurn: (t) => outs.push(t.outcome) });
+  r.start();
+  r.enqueue("the ticket", "t1");
+  r.enqueue("later", "t2");
+  await tick();
+  const c = f.kids[0];
+  c.emitRec({ type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "plan" }] } });
+  c.emitRec({ type: "compaction_end" });
+  c.emitRec({ type: "agent_settled" });
+  await tick();
+  check("a turn ended by a compaction before any work is sent again, ahead of the queue",
+    c.sent.length === 2 && c.sent[1].id === "t1" && c.sent[1].message === "the ticket" && outs[0].startsWith("re-queued"), JSON.stringify([c.sent, outs]));
+  c.emitRec({ type: "compaction_end" });
+  c.emitRec({ type: "agent_settled" });
+  await tick();
+  check("it is resent only once", c.sent.length === 3 && c.sent[2].id === "t2" && outs[1] === "settled", JSON.stringify([c.sent, outs]));
+  c.emitRec({ type: "tool_execution_start", toolName: "bash", toolCallId: "x", args: {} });
+  c.emitRec({ type: "compaction_end" });
+  c.emitRec({ type: "agent_settled" });
+  await tick();
+  check("a compaction in a turn that ran a tool settles it", c.sent.length === 3 && outs[2] === "settled", JSON.stringify(outs));
+  r.stop();
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
