@@ -27,17 +27,17 @@ category is built from the archive and costs the seats nothing to watch.
 |                    |                                             |
 | DIRECT MESSAGES    |  14:02 vllm: the soak read is clean ...     |
 | * basecamp         |  14:05 starhold: thanks, holding ...        |
-|   fermion . claude |                                             |
+|   desk . claude    |                                             |
 | * vllm          2  |                                             |
-|   lepton . claude  |                                             |
-| o threadchip       |                                             |
+|   gpubox . claude  |                                             |
+| o builder          |                                             |
 |                    |                                             |
 | CHANNELS           |                                             |
-| # lepton-gpu       |                                             |
+| # gpu-queue        |                                             |
 |                    |                                             |
 | BETWEEN AGENTS     |                                             |
 | vllm, starhold     |                                             |
-| vllm, lepton, bc   +---------------------------------------------+
+| vllm, builder, bc  +---------------------------------------------+
 | show older (261)   | [ Join: sends to vllm, starhold and you   ] |
 +--------------------+---------------------------------------------+
 ```
