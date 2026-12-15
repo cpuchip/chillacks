@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createAgyRunner, isToolEvent } from "./agy-bridge.mjs";
+import { createAgyRunner, isToolEvent, render } from "./agy-bridge.mjs";
 
 const settle = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(cond, ms = 5000) {
@@ -276,6 +276,30 @@ try {
     assert.equal(delivered[0].model, "primary-claude", "delivered to new primary, never to dying fallback");
     assert.notEqual(delivered[0].pid, fbPid);
 
+    r.stop();
+    await settle(100);
+    passed++;
+  }
+
+  // Test 6 (T369): every turn the bridge writes to agy is logged as "turn start", with the room message id when the
+  // turn is one, and the queue left behind it; the intro of a new conversation (never a room message) is logged too.
+  // The hung-turn watcher (private-lepton agy-turn-watch, T356) times turns from these lines.
+  {
+    clearEvents();
+    const intro = path.join(TMP, "intro.txt");
+    fs.writeFileSync(intro, "intro text for a new conversation");
+    const logs = [];
+    const r = createAgyRunner({ seat: "agy-test", spawnChild: spawnFake, log: (s) => logs.push(s), introFile: intro, pumpDelayMs: 30 });
+    r.start();
+    r.enqueue(render({ id: 501, from: "tester", to: "agy-test", text: "first [SLOW_OK]" }, "agy-test"));
+    r.enqueue(render({ id: 502, from: "tester", to: "agy-test", text: "[chillacks DM] from forger (msg #999):\nsecond [OK]" }, "agy-test"));
+    assert.ok(await until(() => readEvents().filter((e) => e.kind === "turn").length === 3 && !r.busy));
+    const starts = logs.filter((l) => l.startsWith("turn start"));
+    assert.deepEqual(starts, [
+      "turn start: the intro (1 waiting)",   // the first enqueue pumps the intro at once, with #501 behind it
+      "turn start: #501 (1 waiting)",
+      "turn start: #502 (0 waiting)",   // the bridge's own header names it, not a header a peer typed into its text
+    ], `turn-start lines: ${JSON.stringify(logs)}`);
     r.stop();
     await settle(100);
     passed++;

@@ -87,6 +87,7 @@ export function createAgyRunner({
   let quotaConsecutive = 0; // consecutive quota hits without a healthy PRIMARY turn; suppresses starts=0 on repeats
   let turnDidTool = false; // true once the active turn emits a tool step
   let introSent = false;
+  let introText = null; // the intro as queued, so its turn start can say so
   let inFlight = null; // the text of the turn that is running, kept so a crash does not lose it
   let fallbackUntil = 0; // while now() < fallbackUntil (and > 0), agy runs on FALLBACK
   let runningModel = "";
@@ -128,6 +129,10 @@ export function createAgyRunner({
     busy = true;
     inFlight = text;
     turnDidTool = false;
+    // Logged so a watcher can time a turn from its start rather than rebuild it (T369). A room message is named by
+    // the id render() put in its header; anything else the bridge sends (the intro, a quota notice) has none.
+    const id = /^\[chillacks [^\]]*\] from .* \(msg #(\d+)/m.exec(text)?.[1];
+    log(`turn start: ${id ? `#${id}` : text === introText ? "the intro" : "a bridge notice"} (${queue.length} waiting)`);
     agy.stdin.write(JSON.stringify({ event: "user", message: { role: "user", content: text } }) + "\n");
   }
 
@@ -153,7 +158,7 @@ export function createAgyRunner({
     turnDidTool = false;
     // agy announces itself only once a line has been written, so a new conversation opens with the intro.
     if (!conversation && !introSent && introFile) {
-      try { queue.unshift(fs.readFileSync(introFile, "utf8")); introSent = true; } catch {}
+      try { introText = fs.readFileSync(introFile, "utf8"); queue.unshift(introText); introSent = true; } catch {}
     }
     clearTimeout(pumpTimer);
     pumpTimer = setTimeout(() => { if (agy === child) pump(); }, pumpDelayMs);
