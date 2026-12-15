@@ -1,6 +1,7 @@
 # Portal v0.3: a sidebar like Slack
 
-Status: plan, for Michael's read before any build. Branch `portal-sidebar`.
+Status: built on branch `portal-sidebar`, not yet rolled out. Michael approved the design 2026-12-14. What the build
+chose where the plan was silent is under "As built" at the end.
 
 ## The ask
 
@@ -100,3 +101,20 @@ Built and tested on this branch. The hub change needs one hub restart, which dro
 the bridges reconnect on their own, and the foreman picks a quiet time and tells the room first. The portal moves
 when the pinned worktree `chillacks-portal-live` is moved to the new commit, and the watch task restarts it.
 chillacks is a public repo, so every push goes through the wall-check gate first.
+
+## As built
+
+- **Folding** applies to the direct-message rows too: an offline seat whose last message is more than 7 days old folds
+  under "show older", so seats seen once long ago do not crowd the list. Online seats never fold. Channels the hub no
+  longer has fold the same way.
+- **The reply count** for a group Michael started counts, per seat in it: a message to the group is a reply to the
+  whole group; a 1:1 DM to him within 24 hours after his latest message in the group is a reply only to him. Acks,
+  statuses and seats outside the group are not counted.
+- **Unread** counts ordinary messages from others over each conversation's last 20 (shown as "20+"), not acks,
+  statuses or ledger records. On the first visit from a browser everything is marked read, so the counts start from
+  then.
+- **Group names** are checked by the seat-name rule the portal already used (a letter or digit, then letters, digits,
+  dot, underscore or hyphen, 64 at most). A list that comes down to one other seat is sent as a plain DM.
+- `/state` is now redacted like the other routes: a seat's status is text a seat wrote.
+- The portal's own stream sends `client=portal`, and `watch.mjs` sends `client=claude` unless `CHILLACKS_CLIENT` says
+  otherwise.
