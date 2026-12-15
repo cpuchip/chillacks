@@ -41,6 +41,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { renderInbox, renderLine } from "./frame.mjs";
+import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 const SEAT = process.env.CHILLACKS_AGENT || "";
 if (!SEAT) {
@@ -77,34 +78,29 @@ if (DELIVER === "inbox" && process.platform === "win32" && !INBOX_TOKEN) {
   process.exit(2);
 }
 
-function readToken() {
-  // A token file that was named and cannot be read is fatal: falling through would pick up a token inherited
-  // from whoever launched this process, and the hub would then accept this seat's words as that seat's.
-  const f = process.env.CHILLACKS_TOKEN_FILE;
-  if (f) {
-    let t = "";
-    try { t = fs.readFileSync(f, "utf8").trim(); } catch {}
-    if (!t) {
-      console.error(`CHILLACKS_TOKEN_FILE is set and holds no readable token (${f}); refusing to fall back to another token`);
-      process.exit(2);
-    }
-    return t;
-  }
-  try {
-    const d = JSON.parse(fs.readFileSync(process.env.CHILLACKS_TOKENS || path.join(ARCHIVE, "tokens.json"), "utf8"));
-    const v = d[SEAT];
-    const t = typeof v === "string" ? v : v && v.token ? v.token : "";
-    if (t) return t;
-  } catch {}
-  return process.env.CHILLACKS_TOKEN || "";
-}
-const TOKEN = readToken();
-if (!TOKEN) {
-  console.error(`[watch] no chillacks token for seat ${SEAT} (CHILLACKS_TOKEN_FILE, the token store, or CHILLACKS_TOKEN)`);
+const log = (s) => console.error(`[watch] ${new Date().toISOString()} ${SEAT}: ${s}`);
+let auth;
+try {
+  auth = createChillacksClientAuth({
+    hub: HUB,
+    seat: SEAT,
+    archiveDir: ARCHIVE,
+    log: (m) => console.error(m),
+  });
+} catch (err) {
+  console.error(`[watch] ${err.message}`);
   process.exit(2);
 }
-const headers = { "x-chillacks-token": TOKEN };
-const log = (s) => console.error(`[watch] ${new Date().toISOString()} ${SEAT}: ${s}`);
+if (argv.includes("--vouch")) {
+  try {
+    const res = await auth.vouch();
+    log(`vouched device ${res.deviceId} (${res.fingerprint}); 15-min session verified`);
+    process.exit(0);
+  } catch (err) {
+    console.error(`[watch] --vouch failed: ${err.message}`);
+    process.exit(1);
+  }
+}
 
 // --- one ear per seat on a box ---------------------------------------------------
 // Every stream a seat name holds receives, so a second watcher would deliver each
@@ -202,8 +198,10 @@ if (DELIVER === "inbox" && process.platform !== "win32") {
 
 // --- the stream, retrying forever, same shape as channel.mjs --------------------
 async function listen() {
-  // redirect "error": a hub that answers with a redirect must not get this seat's token carried to another address
+  // redirect "error": a hub that answers with a redirect must not get this seat's credential carried to another address
+  const headers = await auth.getHeaders();
   const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=${encodeURIComponent(process.env.CHILLACKS_CLIENT || "claude")}`, { headers, redirect: "error" });
+  if (res.status === 401) auth.invalidate();
   if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`stream ${res.status}`), { auth: true });
   if (!res.ok) throw new Error(`stream ${res.status}`);
   refused = 0;
@@ -241,6 +239,10 @@ async function run() {
       await listen();
       delay = 1000;
     } catch (e) {
+      if (e instanceof SeatKeyRefusedError) {
+        log(`the hub refuses this seat's key (${e.code}); stopping`);
+        process.exit(5);
+      }
       if (e.auth && ++refused >= 3) {
         log("the hub refuses this seat's token; stopping (a restart with a good token is needed)");
         process.exit(5);

@@ -43,6 +43,15 @@ import {
   makeNtfy,
 } from "./portal-auth.mjs";
 import { createConvIndex, CLIENT_LIB } from "./conv.mjs";
+import { hashSessionToken } from "./pairing/crypto.mjs";
+import { PairingStore } from "./pairing/store.mjs";
+import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
+import {
+  resolveRosterPublicKey,
+  loadSignedProjectionFile,
+  watchSignedProjectionFile,
+} from "./pairing/projection.mjs";
+import { createChillacksClientAuth } from "./pairing/seat-auth.mjs";
 
 const SEAT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_BODY = 200_000;
@@ -966,6 +975,15 @@ export function createPortalServer({
   tokensFile = null,
   authFile = null,
   token = null,
+  keyFile = process.env.CHILLACKS_KEY_FILE || null,
+  deviceId = process.env.CHILLACKS_DEVICE_ID || null,
+  devicesFile = null,
+  rosterPubkey = process.env.CHILLACKS_ROSTER_PUBKEY || "",
+  rosterPubkeyFile = process.env.CHILLACKS_ROSTER_PUBKEY_FILE || "",
+  pairingStateFile = process.env.CHILLACKS_PAIRING_STATE || "",
+  pairingEnabled = null,
+  legacySignin = process.env.CHILLACKS_LEGACY_SIGNIN !== "0",
+  projectionMaxAgeMs = Number(process.env.CHILLACKS_PROJECTION_MAX_AGE_MS || 300_000),
   publicUrl = process.env.CHILLACKS_PORTAL_URL || "",
   now = () => Date.now(),
   fetch: fetchImpl = globalThis.fetch,
@@ -977,12 +995,60 @@ export function createPortalServer({
   const SEATS_DIR = seatsDir || path.join(dir, "seats");
   const TOKENS_FILE = tokensFile || process.env.CHILLACKS_TOKENS || path.join(dir, "tokens.json");
   const AUTH_FILE = authFile || process.env.CHILLACKS_PORTAL_AUTH || path.join(dir, "portal-auth.json");
-  const TOKEN = token || readTokenFromFile(TOKENS_FILE, me);
-  if (!TOKEN) {
-    throw new Error(`portal: no token for "${me}" in ${TOKENS_FILE} (run: node tokens.mjs add ${me})`);
-  }
-  const hubHeaders = { "content-type": "application/json", "x-chillacks-token": TOKEN };
+  const DEVICES_FILE = devicesFile || process.env.CHILLACKS_DEVICES || path.join(dir, "devices.json");
+  const hubAuth = createChillacksClientAuth({
+    hub,
+    seat: me,
+    archiveDir: dir,
+    tokensFile: TOKENS_FILE,
+    token,
+    keyFile,
+    deviceId,
+    fetch: fetchImpl,
+    now,
+    log,
+  });
+  const TOKEN = hubAuth.legacyToken || "";
   const auth = openAuthStore(AUTH_FILE);
+
+  const resolvedRosterKey = resolveRosterPublicKey({
+    key: rosterPubkey,
+    keyFile: rosterPubkeyFile,
+  });
+  const projectionMode = Boolean(resolvedRosterKey);
+  const pairingActive =
+    pairingEnabled === true ||
+    projectionMode ||
+    /^(1|true|yes)$/i.test(process.env.CHILLACKS_PAIRING || "");
+  let pairingStore = null;
+  let pairingEngine = null;
+  let devicesWatcher = null;
+  if (pairingActive) {
+    pairingStore = new PairingStore({
+      persistPath: pairingStateFile || null,
+    });
+    pairingEngine = new PairingEngine({
+      store: pairingStore,
+      app: "chillacks",
+      now,
+      requireProjection: projectionMode,
+      projectionMaxAgeMs,
+    });
+    if (projectionMode) {
+      const initProj = loadSignedProjectionFile({
+        store: pairingStore,
+        filePath: DEVICES_FILE,
+        rosterPubkey: resolvedRosterKey,
+        expectedApp: "chillacks",
+        now: now(),
+      });
+      if (initProj.ok) {
+        log(`[portal] devices.json loaded (v${initProj.version}, ${initProj.count} device(s))`);
+      } else {
+        log(`[portal] devices.json not ready (${initProj.code}: ${initProj.message}); failing closed`);
+      }
+    }
+  }
 
   let currentPublicUrl = String(publicUrl || "");
   let secure = currentPublicUrl.startsWith("https:");
@@ -1006,10 +1072,12 @@ export function createPortalServer({
     while (!stopped) {
       presenceAbort = new AbortController();
       try {
+        const streamHeaders = await hubAuth.getHeaders({ "content-type": "application/json" });
         const res = await fetchImpl(`${hub}/stream?agent=${encodeURIComponent(me)}&box=${encodeURIComponent(os.hostname())}&client=portal`, {
-          headers: hubHeaders,
+          headers: streamHeaders,
           signal: presenceAbort.signal,
         });
+        if (res.status === 401) hubAuth.invalidate();
         if (!res.ok) throw new Error(`stream ${res.status}`);
         log(`[portal] present in the room as ${me}`);
         backoff = 1000;
@@ -1099,13 +1167,61 @@ export function createPortalServer({
     }
   }
 
+  function dropDeviceWatchers(deviceId) {
+    if (!deviceId) return;
+    for (const w of [...watchers]) {
+      if (w.deviceId === deviceId) {
+        clearInterval(w.ping);
+        watchers.delete(w);
+        try { w.res.end(); } catch {}
+      }
+    }
+  }
+
+  function isWatcherStillValid(w, t) {
+    if (w.authKind === "pairing") {
+      if (!pairingEngine) return false;
+      try {
+        pairingEngine.authenticateSession(w.sessionToken);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(legacySignin && auth.verify(w.sessionToken, { now: t }));
+  }
+
   function dropInvalidWatchers() {
     const t = now();
     for (const w of [...watchers]) {
-      if (!auth.verify(w.sessionToken, { now: t })) {
+      if (!isWatcherStillValid(w, t)) {
         dropSessionWatchers(w.sessionId);
       }
     }
+  }
+
+  if (projectionMode && pairingStore) {
+    devicesWatcher = watchSignedProjectionFile({
+      store: pairingStore,
+      filePath: DEVICES_FILE,
+      rosterPubkey: resolvedRosterKey,
+      expectedApp: "chillacks",
+      now,
+      debounceMs: 60,
+      pollMs: 500,
+      onReload(res) {
+        log(`[portal] devices.json reloaded (v${res.version}, dropped=${res.droppedDeviceIds.length})`);
+        for (const devId of res.droppedDeviceIds) dropDeviceWatchers(devId);
+        dropInvalidWatchers();
+      },
+      onError(err) {
+        log(`[portal] devices.json reload refused (${err.code}): ${err.message}`);
+        if (err.code === "projection_stale" && pairingStore.projection) {
+          pairingStore.projection = { ...pairingStore.projection, expires_at: 0 };
+          dropInvalidWatchers();
+        }
+      },
+    });
   }
 
   /** The last n messages of the whole record, for a new /events stream. The tail is read first, so what this
@@ -1123,7 +1239,7 @@ export function createPortalServer({
     for (const raw of fresh) {
       const m = redactDeep(raw, secrets);
       for (const w of [...watchers]) {
-        if (!auth.verify(w.sessionToken, { now: t })) {
+        if (!isWatcherStillValid(w, t)) {
           dropSessionWatchers(w.sessionId);
           continue;
         }
@@ -1172,9 +1288,9 @@ export function createPortalServer({
 
   async function hubPost(p, body) {
     try {
-      const r = await fetchImpl(`${hub}${p}`, {
+      const r = await hubAuth.fetch(`${hub}${p}`, {
         method: "POST",
-        headers: hubHeaders,
+        headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
       return { status: r.status, body: await r.json() };
@@ -1214,7 +1330,69 @@ export function createPortalServer({
     p === "/ack" ||
     p === "/conversations" ||
     p === "/history" ||
-    p.startsWith("/api/");
+    p.startsWith("/api/") ||
+    p.startsWith("/v1/");
+
+  function extractBearer(req) {
+    const raw = String(req.headers.authorization || "");
+    return raw.startsWith("Bearer ") ? raw.slice(7).trim() : "";
+  }
+
+  function verifyPortalAuth(req, t) {
+    const bearer = extractBearer(req);
+    if (pairingActive && bearer) {
+      try {
+        const actor = pairingEngine.authenticateSession(bearer);
+        return {
+          kind: "pairing",
+          via: "bearer",
+          id: actor.device_id,
+          deviceId: actor.device_id,
+          name: actor.device_name,
+          rawToken: bearer,
+          actor,
+        };
+      } catch (err) {
+        if (err instanceof ProtocolError && err.status === 503) throw err;
+        return null;
+      }
+    }
+    const rawCookie = parseCookies(req)[COOKIE_NAME] || "";
+    if (!rawCookie) return null;
+    if (pairingActive && rawCookie.startsWith("dev_")) {
+      const tokenVal = rawCookie.slice(4);
+      try {
+        const actor = pairingEngine.authenticateSession(tokenVal);
+        return {
+          kind: "pairing",
+          via: "cookie",
+          id: actor.device_id,
+          deviceId: actor.device_id,
+          name: actor.device_name,
+          rawToken: tokenVal,
+          actor,
+        };
+      } catch (err) {
+        if (err instanceof ProtocolError && err.status === 503) throw err;
+        return null;
+      }
+    }
+    if (legacySignin) {
+      const s = auth.verify(rawCookie, { now: t });
+      if (s) {
+        return {
+          kind: "legacy",
+          via: "cookie",
+          id: s.id,
+          deviceId: null,
+          name: s.name,
+          rawToken: rawCookie,
+          actor: null,
+        };
+      }
+    }
+    return null;
+  }
 
   async function onRequest(req, res) {
     let url;
@@ -1231,8 +1409,65 @@ export function createPortalServer({
       return sendJson(res, 200, { ok: true });
     }
 
+    // --- House Device Pairing v1 unauthenticated endpoints (/v1/pair/*, /v1/auth/*) ---
+    if (pairingActive && route.startsWith("/v1/")) {
+      const clientKey = req.socket?.remoteAddress || "127.0.0.1";
+      const parsePairingJson = async () => {
+        if (req.headers.origin && !isSameOrigin(req, { publicOrigin, secure })) {
+          throw new ProtocolError(403, "cross_origin", "Cross-origin request refused");
+        }
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (req.method !== "GET" && !ct.startsWith("application/json")) {
+          throw new ProtocolError(415, "json_only", "JSON content-type required");
+        }
+        const raw = await readBody(req);
+        if (!raw) return {};
+        try {
+          return JSON.parse(raw);
+        } catch {
+          throw new ProtocolError(400, "invalid_json", "Body is not valid JSON");
+        }
+      };
+      try {
+        if (req.method === "POST" && route === "/v1/pair/init") {
+          return sendJson(res, 201, pairingEngine.initPairing(await parsePairingJson(), { clientKey }));
+        }
+        if (req.method === "POST" && route === "/v1/pair/reveal") {
+          return sendJson(res, 200, pairingEngine.revealPairing(await parsePairingJson()));
+        }
+        const statusMatch = /^\/v1\/pair\/status\/([A-Za-z0-9_-]+)$/.exec(route);
+        if (req.method === "GET" && statusMatch) {
+          return sendJson(res, 200, pairingEngine.getPairingStatus(statusMatch[1]));
+        }
+        if (req.method === "POST" && route === "/v1/auth/challenge") {
+          return sendJson(res, 200, pairingEngine.createAuthChallenge(await parsePairingJson(), { clientKey }));
+        }
+        if (req.method === "POST" && route === "/v1/auth/verify") {
+          const out = pairingEngine.verifyAuthChallenge(await parsePairingJson());
+          const extra = {};
+          if (out.device_kind === "human" && out.session_token && Number.isFinite(out.expires_at)) {
+            const maxAge = Math.max(0, Math.floor((out.expires_at - t) / 1000));
+            extra["set-cookie"] = sessionCookieHeader(`dev_${out.session_token}`, { maxAge, secure });
+          }
+          return sendJson(res, 200, out, extra);
+        }
+      } catch (err) {
+        if (err instanceof ProtocolError) {
+          return sendJson(res, err.status, {
+            error: err.code,
+            message: err.message,
+            ...(err.extra || {}),
+          });
+        }
+        throw err;
+      }
+    }
+
     // One-time sign-in: GET shows one button (does NOT spend code); POST redeems once.
     if (route === "/signin") {
+      if (!legacySignin) {
+        return sendHtml(res, 403, signedOutPage("One-time link sign-in is disabled. Pair a trusted device to continue."));
+      }
       if (req.method === "GET") {
         const qCode = url.searchParams.get("code") || "";
         if (!qCode) return sendHtml(res, 200, signedOutPage("Open a fresh sign-in link to continue."));
@@ -1270,9 +1505,16 @@ export function createPortalServer({
       });
     }
 
-    // Every other route requires a valid non-revoked, non-expired session cookie.
-    const rawCookie = parseCookies(req)[COOKIE_NAME] || "";
-    const session = rawCookie ? auth.verify(rawCookie, { now: t }) : null;
+    // Every other route requires a valid paired device session (Bearer/cookie) or legacy session cookie.
+    let session = null;
+    try {
+      session = verifyPortalAuth(req, t);
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        return sendJson(res, err.status, { error: err.code, message: err.message });
+      }
+      throw err;
+    }
     if (!session) {
       if (req.method === "GET" && !isApiRoute(route)) {
         return sendHtml(res, 401, signedOutPage());
@@ -1280,13 +1522,79 @@ export function createPortalServer({
       return sendJson(res, 401, { error: "unauthorized" });
     }
 
-    // State-changing browser requests must be same-origin JSON (CSRF defense).
+    // State-changing browser requests (cookie-authenticated) must be same-origin JSON (CSRF defense).
+    // Bearer-authenticated native/API device calls still require JSON and refuse cross-origin Origin headers.
     if (req.method !== "GET" && req.method !== "HEAD") {
-      if (!isSameOrigin(req, { publicOrigin, secure })) {
-        return sendJson(res, 403, { error: "cross_origin" });
+      if (session.via === "cookie" || req.headers.origin) {
+        if (!isSameOrigin(req, { publicOrigin, secure })) {
+          return sendJson(res, 403, { error: "cross_origin" });
+        }
       }
       if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
         return sendJson(res, 415, { error: "json_only" });
+      }
+    }
+
+    // --- Authenticated House Device Pairing v1 approver/device routes ---
+    if (pairingActive && route.startsWith("/v1/")) {
+      if (!session.actor) {
+        return sendJson(res, 403, { error: "paired_device_required", message: "A paired device session is required" });
+      }
+      const parseBodyJson = async () => {
+        const raw = await readBody(req);
+        if (!raw) return {};
+        try {
+          return JSON.parse(raw);
+        } catch {
+          throw new ProtocolError(400, "invalid_json", "Body is not valid JSON");
+        }
+      };
+      try {
+        if (req.method === "GET" && route === "/v1/whoami") {
+          return sendJson(res, 200, session.actor);
+        }
+        if (req.method === "GET" && route === "/v1/devices") {
+          return sendJson(res, 200, { devices: pairingEngine.listDevices(session.actor) });
+        }
+        if (req.method === "GET" && route === "/v1/pair/pending") {
+          return sendJson(res, 200, {
+            pending: pairingEngine.listPendingRequests(session.actor),
+            recent_aborted: pairingEngine.listRecentAttempts(session.actor),
+          });
+        }
+        if (req.method === "GET" && route === "/v1/pair/attempts") {
+          return sendJson(res, 200, { attempts: pairingEngine.listRecentAttempts(session.actor) });
+        }
+        if (req.method === "POST" && route === "/v1/pair/approve") {
+          return sendJson(res, 200, pairingEngine.approvePairing(await parseBodyJson(), session.actor));
+        }
+        if (req.method === "POST" && route === "/v1/pair/deny") {
+          return sendJson(res, 200, pairingEngine.denyPairing(await parseBodyJson(), session.actor));
+        }
+        if (req.method === "POST" && route === "/v1/pair/pending/clear") {
+          const body = await parseBodyJson();
+          return sendJson(res, 200, pairingEngine.clearPendingRequests(session.actor, { app: body?.app || "chillacks" }));
+        }
+        if (req.method === "POST" && route === "/v1/pair/attempts/reset") {
+          const body = await parseBodyJson();
+          return sendJson(res, 200, pairingEngine.resetAbortedLimit(session.actor, { app: body?.app || "chillacks" }));
+        }
+        const devRevokeMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/revoke$/.exec(route);
+        if (req.method === "POST" && devRevokeMatch) {
+          const body = await parseBodyJson();
+          const out = pairingEngine.revokeDevice(devRevokeMatch[1], session.actor, { scope: body?.scope ?? "app" });
+          dropDeviceWatchers(devRevokeMatch[1]);
+          return sendJson(res, 200, out);
+        }
+      } catch (err) {
+        if (err instanceof ProtocolError) {
+          return sendJson(res, err.status, {
+            error: err.code,
+            message: err.message,
+            ...(err.extra || {}),
+          });
+        }
+        throw err;
       }
     }
 
@@ -1304,9 +1612,16 @@ export function createPortalServer({
       });
       res.write(": connected\n\n");
       for (const m of backlog(100)) res.write(`data: ${JSON.stringify(m)}\n\n`);
-      const watcher = { res, sessionId: session.id, sessionToken: rawCookie, ping: null };
+      const watcher = {
+        res,
+        sessionId: session.id,
+        deviceId: session.deviceId,
+        sessionToken: session.rawToken,
+        authKind: session.kind,
+        ping: null,
+      };
       watcher.ping = setInterval(() => {
-        if (!auth.verify(rawCookie, { now: now() })) {
+        if (!isWatcherStillValid(watcher, now())) {
           dropSessionWatchers(session.id);
           return;
         }
@@ -1323,7 +1638,9 @@ export function createPortalServer({
 
     if (req.method === "GET" && route === "/state") {
       try {
-        const r = await fetchImpl(`${hub}/roster`, { headers: hubHeaders });
+        const r = await hubAuth.fetch(`${hub}/roster`, {
+          headers: { "content-type": "application/json" },
+        });
         // statuses are seat-written text: redacted like everything else the portal serves
         return sendJson(res, 200, redactDeep({ me, ...(await r.json()) }, collectReadableTokens(TOKENS_FILE, TOKEN)));
       } catch (e) {
@@ -1450,7 +1767,17 @@ export function createPortalServer({
     if (req.method === "POST" && route === "/api/signout") {
       let body = {};
       try { body = JSON.parse((await readBody(req)) || "{}"); } catch {}
-      if (body && body.all === true) {
+      if (session.kind === "pairing" && pairingStore) {
+        if (body && body.all === true) {
+          pairingStore.purgeSessionsForDevice(session.deviceId);
+          dropDeviceWatchers(session.deviceId);
+        } else {
+          try {
+            pairingStore.sessions.delete(hashSessionToken(session.rawToken));
+          } catch {}
+          dropSessionWatchers(session.id);
+        }
+      } else if (body && body.all === true) {
         auth.revokeAll(session.name, { now: t });
         dropSessionWatchers(null);
       } else {
@@ -1473,6 +1800,8 @@ export function createPortalServer({
   return {
     server,
     auth,
+    pairingStore,
+    pairingEngine,
     setPublicUrl,
     get activeWatchers() {
       return watchers.size;
@@ -1493,6 +1822,7 @@ export function createPortalServer({
       if (presenceAbort) try { presenceAbort.abort(); } catch {}
       if (fsWatcher) try { fsWatcher.close(); } catch {}
       if (authFsWatcher) try { authFsWatcher.close(); } catch {}
+      if (devicesWatcher) try { devicesWatcher.close(); } catch {}
       if (pollTimer) clearInterval(pollTimer);
       if (tailTimer) clearTimeout(tailTimer);
       if (authTimer) clearTimeout(authTimer);

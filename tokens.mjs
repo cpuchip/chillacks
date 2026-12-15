@@ -64,6 +64,36 @@ if (cmd === "add") {
   const names = Object.keys(tokens);
   console.log(FILE);
   console.log(names.length ? names.map((n) => `  ${n}`).join("\n") : "  (no agents)");
+} else if (cmd === "devices") {
+  const devicesFile = process.env.CHILLACKS_DEVICES || path.join(DIR, "devices.json");
+  const stateFile = process.env.CHILLACKS_PAIRING_STATE || "";
+  const rows = [];
+  const seenIds = new Set();
+  for (const f of [devicesFile, stateFile].filter(Boolean)) {
+    if (!fs.existsSync(f)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(f, "utf8"));
+      const list = Array.isArray(parsed.devices) ? parsed.devices : [];
+      for (const d of list) {
+        if (!d || !d.device_id || seenIds.has(d.device_id)) continue;
+        seenIds.add(d.device_id);
+        rows.push(d);
+      }
+    } catch (e) {
+      console.error(`warning: could not parse ${f}: ${e.message}`);
+    }
+  }
+  console.log(devicesFile);
+  if (!rows.length) {
+    console.log("  (no enrolled devices)");
+  } else {
+    for (const d of rows) {
+      const scopes = Array.isArray(d.scopes) ? d.scopes.join(",") : "";
+      console.log(
+        `  ${d.device_name || "?"}\t${d.device_kind || "?"}\t${d.status || "?"}\t${d.alg || "?"}\t${d.fingerprint || "-"}\t${d.device_id}\t[${scopes}]`,
+      );
+    }
+  }
 } else if (cmd === "rm") {
   refuseIfManaged("revoke");
   if (!tokens[name]) {
@@ -74,6 +104,6 @@ if (cmd === "add") {
   save(tokens);
   console.log(`removed "${name}" — that session loses access at its next reconnect`);
 } else {
-  console.error("usage: tokens.mjs add <name> | list | rm <name>");
+  console.error("usage: tokens.mjs add <name> | list | devices | rm <name>");
   process.exit(2);
 }

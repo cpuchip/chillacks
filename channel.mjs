@@ -23,6 +23,7 @@ import {
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import os from "node:os";
+import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 // Naming yourself is how you JOIN. Without CHILLACKS_AGENT the shim stays a
 // lurker: tools work, but it never opens the stream and never shows in the
@@ -61,10 +62,20 @@ const TOKEN = process.env.CHILLACKS_TOKEN || "";
 
 // content-type is not decoration here: the hub refuses anything that could have
 // come from a browser, and application/json is what forces a CORS preflight.
-const headers = {
-  "content-type": "application/json",
-  ...(TOKEN ? { "x-chillacks-token": TOKEN } : {}),
-};
+const auth = createChillacksClientAuth({
+  hub: HUB,
+  seat: AGENT || ME,
+  token: TOKEN || null,
+  foreman: FOREMAN,
+  allowTokenless: true,
+  preferEnvToken: true,
+  log: (msg) => console.error(msg),
+});
+
+async function hubFetch(routeOrUrl, init = {}) {
+  const extra = { "content-type": "application/json", ...(init.headers || {}) };
+  return auth.fetch(routeOrUrl, { ...init, headers: extra });
+}
 
 const mcp = new Server(
   { name: "chillacks", version: "0.2.0" },
@@ -178,9 +189,8 @@ const mcp = new Server(
 
 // --- outbound -------------------------------------------------------------
 async function post(path, body) {
-  const r = await fetch(`${HUB}${path}`, {
+  const r = await hubFetch(path, {
     method: "POST",
-    headers,
     body: JSON.stringify(body),
   });
   if (!r.ok) throw new Error(`hub ${r.status}: ${await r.text()}`);
@@ -362,7 +372,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       };
     }
     if (name === "chillacks_quiet") {
-      const r = await fetch(`${HUB}/quiet`, { method: "POST", headers, body: JSON.stringify({ from: ME, seconds: args.seconds }) });
+      const r = await hubFetch("/quiet", { method: "POST", body: JSON.stringify({ from: ME, seconds: args.seconds }) });
       const out = await r.json().catch(() => ({}));
       if (r.status === 501) return { content: [{ type: "text", text: `not set: ${out.error}` }] };
       if (!r.ok) throw new Error(`hub ${r.status}: ${JSON.stringify(out)}`);
@@ -378,7 +388,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       };
     }
     if (name === "chillacks_roster") {
-      const r = await fetch(`${HUB}/roster`, { headers });
+      const r = await hubFetch("/roster");
       const j = await r.json();
       const chans = Object.entries(j.channels || {})
         .map(([c, m]) => `#${c}[${m.join(",")}]`)
@@ -402,7 +412,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const n = Math.min(Math.max(Number(args.limit) || 20, 1), 200);
       const q = new URLSearchParams({ limit: String(n) });
       if (args.channel) q.set("channel", String(args.channel));
-      const r = await fetch(`${HUB}/history?${q}`, { headers });
+      const r = await hubFetch(`/history?${q}`);
       const j = await r.json();
       const lines = (j.messages || []).map((m) => {
         const dest = m.to ? `-> ${m.to}` : Array.isArray(m.group) ? `-> group(${m.group.join(",")})` : m.channel ? `#${m.channel}` : "#all";
@@ -421,7 +431,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     if (name === "chillacks_channels") {
       if (args.action === "list") {
-        const r = await fetch(`${HUB}/channels`, { headers });
+        const r = await hubFetch("/channels");
         const j = await r.json();
         const lines = Object.entries(j.channels || {}).map(
           ([c, m]) => `#${c}: ${m.join(", ")}`,
@@ -575,9 +585,12 @@ if (LURKER) {
 
 // --- inbound: SSE from the hub, retrying forever --------------------------
 async function listen() {
+  const streamHeaders = await auth.getHeaders({ "content-type": "application/json" });
   const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(ME)}&box=${encodeURIComponent(os.hostname())}&client=claude`, {
-    headers,
+    headers: streamHeaders,
+    redirect: "error",
   });
+  if (res.status === 401) auth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
   console.error(`[chillacks] ${ME} joined the room`);
 
@@ -635,6 +648,10 @@ async function run() {
       await listen();
       backoff = 500;
     } catch (e) {
+      if (e instanceof SeatKeyRefusedError) {
+        console.error(`[chillacks] ${ME}: key refused (${e.code}); stopping stream until key is re-enrolled`);
+        return;
+      }
       console.error(`[chillacks] ${e.message} — retry in ${backoff}ms`);
       await new Promise((r) => setTimeout(r, backoff));
       backoff = Math.min(backoff * 2, 15_000);

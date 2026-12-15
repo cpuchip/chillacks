@@ -22,6 +22,13 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { URL } from "node:url";
 import { newLedger, decide, apply, sweep, view } from "./claims.mjs";
+import { PairingStore } from "./pairing/store.mjs";
+import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
+import {
+  resolveRosterPublicKey,
+  loadSignedProjectionFile,
+  watchSignedProjectionFile,
+} from "./pairing/projection.mjs";
 
 const HOST = process.env.CHILLACKS_HOST || "127.0.0.1";
 const PORT = Number(process.env.CHILLACKS_PORT || 8790);
@@ -49,15 +56,9 @@ process.on("uncaughtException", (e) => {
   process.exit(1);
 });
 
-// Refuse to go wide open. Binding the mesh IP without a token would put an
+// Refuse to go wide open. Binding the mesh IP without auth would put an
 // unauthenticated text pipe in front of sessions running --dangerously-skip-permissions.
-if (!LOOPBACK && !TOKEN) {
-  console.error(
-    `chillacks: refusing to bind ${HOST} without CHILLACKS_TOKEN.\n` +
-      `An ungated channel is a prompt-injection vector. Set a token or bind 127.0.0.1.`,
-  );
-  process.exit(2);
-}
+// (Enforced right after legacy tokens and device-pairing projections load below.)
 
 /** name -> Set of { write(msg), end(), joined, authed, kind: 'sse'|'ws' }.
  *  One name may hold several streams (2026-09-22). A newer stream used to
@@ -251,21 +252,29 @@ function parseGroup(to, from) {
  *  characters a name may hold, so neither can break a line on the roster or in the portal. */
 const streamTag = (s) => String(s || "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || null;
 
-/** @name tokens that match a KNOWN agent (roster or token file). A mention
+function pairedDeviceNames() {
+  if (!pairingStore) return [];
+  return pairingStore
+    .listDevices({ app: "chillacks", includeRevoked: false })
+    .map((d) => d.device_name)
+    .filter(Boolean);
+}
+
+/** @name tokens that match a KNOWN agent (roster, token file, or paired devices). A mention
  *  reaches across channel boundaries; an unknown @word is just prose. */
 function mentionsIn(text) {
-  const names = new Set([...members.keys(), ...tokenToName.values()]);
+  const names = new Set([...members.keys(), ...tokenToName.values(), ...pairedDeviceNames()]);
   const out = new Set();
   for (const m of String(text).matchAll(/@([a-z0-9][a-z0-9_-]*)/gi))
     if (names.has(m[1])) out.add(m[1]);
   return [...out];
 }
 
-/** Every name the hub could address: present, token-holding, in a channel, or
+/** Every name the hub could address: present, token-holding, paired, in a channel, or
  *  has ever sent. Absent-but-known reads as "archived, they catch up later";
  *  unknown is a typo or a nickname nobody registered, and must say so. */
 function knownNames() {
-  const names = new Set([...members.keys(), ...tokenToName.values(), ...seen]);
+  const names = new Set([...members.keys(), ...tokenToName.values(), ...pairedDeviceNames(), ...seen]);
   for (const s of channels.values()) for (const n of s) names.add(n);
   return names;
 }
@@ -410,9 +419,34 @@ function claimText(r) {
 // Identity is now derived from a bearer token the hub maps to a name, and the
 // client's claimed `from` is ignored entirely.
 const TOKENS_FILE = process.env.CHILLACKS_TOKENS || path.join(ARCHIVE_DIR, "tokens.json");
+const DEVICES_FILE = process.env.CHILLACKS_DEVICES || path.join(ARCHIVE_DIR, "devices.json");
+const PAIRING_STATE_FILE = process.env.CHILLACKS_PAIRING_STATE || "";
+const LEGACY_TOKENS_ENABLED = process.env.CHILLACKS_LEGACY_TOKENS !== "0";
+const PROJECTION_MAX_AGE_MS = Number(process.env.CHILLACKS_PROJECTION_MAX_AGE_MS || 300_000);
+const SEAT_SESSION_TTL_MS = Number(process.env.CHILLACKS_SEAT_SESSION_TTL_MS || 900_000);
+const BROWSER_SESSION_TTL_MS = Number(process.env.CHILLACKS_BROWSER_SESSION_TTL_MS || 86_400_000);
+const PAIRING_STANDALONE = /^(1|true|yes)$/i.test(process.env.CHILLACKS_PAIRING || "");
+
+let ROSTER_PUBKEY = "";
+try {
+  ROSTER_PUBKEY = resolveRosterPublicKey({
+    key: process.env.CHILLACKS_ROSTER_PUBKEY || "",
+    keyFile: process.env.CHILLACKS_ROSTER_PUBKEY_FILE || "",
+  });
+} catch (e) {
+  console.error(`[chillacks] invalid roster public key (${e.message}) — REFUSING to run open`);
+  process.exit(2);
+}
+const PAIRING_PROJECTION_MODE = Boolean(ROSTER_PUBKEY);
+const PAIRING_ENABLED = PAIRING_PROJECTION_MODE || PAIRING_STANDALONE;
+
 let tokenToName = new Map();
+/** per-seat counter of legacy static token hits during dual-accept migration */
+const legacyAuthHits = new Map();
 
 let AUTH = false;
+let pairingStore = null;
+let pairingEngine = null;
 
 /** Read tokens from disk. Returns false if nothing usable was found.
  *
@@ -422,6 +456,10 @@ let AUTH = false;
  * safer without a restart is a convenience; getting *less* safe without one is
  * a footgun, and the two are not symmetric. */
 function loadTokens({ initial = false } = {}) {
+  if (!LEGACY_TOKENS_ENABLED) {
+    tokenToName = new Map();
+    return false;
+  }
   let next = new Map();
   if (fs.existsSync(TOKENS_FILE)) {
     try {
@@ -460,8 +498,99 @@ function loadTokens({ initial = false } = {}) {
 }
 loadTokens({ initial: true });
 
+/** Drops every open SSE or WebSocket stream belonging to a revoked/rotated device_id. */
+function dropDeviceStreams(deviceId) {
+  if (!deviceId) return 0;
+  let dropped = 0;
+  for (const [name, set] of [...members]) {
+    for (const m of [...set]) {
+      if (m.deviceId !== deviceId) continue;
+      m.end();
+      dropStream(name, m);
+      dropped++;
+    }
+  }
+  if (dropped) {
+    console.error(`[chillacks] dropped ${dropped} stream(s) for revoked/rotated device ${deviceId}`);
+  }
+  return dropped;
+}
+
+if (PAIRING_ENABLED) {
+  AUTH = true;
+  pairingStore = new PairingStore({
+    persistPath: PAIRING_STATE_FILE || null,
+  });
+  pairingEngine = new PairingEngine({
+    store: pairingStore,
+    app: "chillacks",
+    requireProjection: PAIRING_PROJECTION_MODE,
+    projectionMaxAgeMs: PROJECTION_MAX_AGE_MS,
+    seatSessionTtlMs: SEAT_SESSION_TTL_MS,
+    browserSessionTtlMs: BROWSER_SESSION_TTL_MS,
+    verifyVoucher: (voucherToken) => {
+      if (!LEGACY_TOKENS_ENABLED) return null;
+      const seatName = tokenToName.get(voucherToken);
+      if (!seatName) return null;
+      return {
+        vouched_by: `legacy-token:${seatName}`,
+        seat_name: seatName,
+        app: "chillacks",
+        allowed_scopes: ["chat:read", "chat:send"],
+      };
+    },
+  });
+
+  if (PAIRING_PROJECTION_MODE) {
+    const initProj = loadSignedProjectionFile({
+      store: pairingStore,
+      filePath: DEVICES_FILE,
+      rosterPubkey: ROSTER_PUBKEY,
+      expectedApp: "chillacks",
+      now: Date.now(),
+    });
+    if (initProj.ok) {
+      console.error(
+        `[chillacks] devices.json loaded (v${initProj.version}, ${initProj.count} device(s), app=chillacks)`,
+      );
+    } else {
+      console.error(
+        `[chillacks] ! devices.json not ready at startup (${initProj.code}: ${initProj.message}) — failing closed until a valid signed projection arrives`,
+      );
+    }
+    watchSignedProjectionFile({
+      store: pairingStore,
+      filePath: DEVICES_FILE,
+      rosterPubkey: ROSTER_PUBKEY,
+      expectedApp: "chillacks",
+      debounceMs: 80,
+      pollMs: 1000,
+      onReload(res) {
+        console.error(
+          `[chillacks] devices.json reloaded (v${res.version}, ${res.count} device(s), dropped=${res.droppedDeviceIds.length})`,
+        );
+        for (const devId of res.droppedDeviceIds) dropDeviceStreams(devId);
+      },
+      onError(err) {
+        console.error(`[chillacks] ! devices.json reload refused (${err.code}): ${err.message}`);
+        if (err.code === "projection_stale" && pairingStore.projection) {
+          // Ensure an expired file on disk fails closed immediately rather than riding an old timer.
+          pairingStore.projection = { ...pairingStore.projection, expires_at: 0 };
+        }
+      },
+    });
+  }
+}
+
 if (!LOOPBACK && !AUTH) {
-  console.error(`chillacks: refusing to bind ${HOST} without per-agent tokens.`);
+  console.error(`chillacks: refusing to bind ${HOST} without per-agent tokens or signed devices.json.`);
+  process.exit(2);
+}
+if (!LOOPBACK && !TOKEN && !PAIRING_ENABLED) {
+  console.error(
+    `chillacks: refusing to bind ${HOST} without CHILLACKS_TOKEN or device pairing.\n` +
+      `An ungated channel is a prompt-injection vector. Set a token, configure device pairing, or bind 127.0.0.1.`,
+  );
   process.exit(2);
 }
 
@@ -506,10 +635,56 @@ function dropUnauthenticated() {
   if (n) console.error(`[chillacks] dropped ${n} pre-identity stream(s) — they will reconnect with tokens`);
 }
 
-/** The authenticated name, or null. Never trust a name off the wire. */
-function identify(req) {
-  const t = req.headers["x-chillacks-token"];
-  return t ? tokenToName.get(t) ?? null : null;
+function extractAuthHeader(req, scheme) {
+  const raw = String(req.headers.authorization || "");
+  const prefix = `${scheme} `;
+  return raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : "";
+}
+
+/** The authenticated identity { name, deviceId, method, actor? }, or null.
+ *  Throws ProtocolError(503, 'projection_stale') when a pairing Bearer session
+ *  cannot be verified because the signed projection has expired (fail closed). */
+function identifyWithMeta(req) {
+  const bearer = extractAuthHeader(req, "Bearer");
+  if (PAIRING_ENABLED && bearer) {
+    try {
+      const actor = pairingEngine.authenticateSession(bearer);
+      return {
+        name: actor.device_name,
+        deviceId: actor.device_id,
+        method: "pairing",
+        actor,
+      };
+    } catch (err) {
+      if (err instanceof ProtocolError && err.status === 503) throw err;
+      return null;
+    }
+  }
+  if (LEGACY_TOKENS_ENABLED) {
+    const t = req.headers["x-chillacks-token"];
+    const name = t ? tokenToName.get(t) ?? null : null;
+    if (name) {
+      const count = (legacyAuthHits.get(name) || 0) + 1;
+      legacyAuthHits.set(name, count);
+      if (PAIRING_ENABLED && count === 1) {
+        console.error(`[chillacks] auth.legacy_used seat=${name} (migrate to device key before disabling legacy tokens)`);
+      }
+      return { name, deviceId: null, method: "legacy", actor: null };
+    }
+  }
+  return null;
+}
+
+/** Checks whether a paired device stream is still active and its projection fresh. */
+function isPairedDeviceStillValid(deviceId) {
+  if (!deviceId || !PAIRING_ENABLED) return true;
+  const dev = pairingStore.getDevice(deviceId);
+  if (!dev || dev.status !== "active") return false;
+  if (PAIRING_PROJECTION_MODE) {
+    const meta = pairingStore.getProjectionMeta();
+    if (!meta || Date.now() >= meta.expires_at) return false;
+  }
+  return true;
 }
 
 /** Refuse anything a browser could have sent.
@@ -639,12 +814,12 @@ function flush(name) {
 // Still zero dependencies: the server side of RFC6455 is a SHA-1 handshake,
 // an unmasked text-frame writer, and a masked-frame reader for close/ping.
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-/** ticket -> { name, expires } */
+/** ticket -> { name, deviceId, expires } */
 const wsTickets = new Map();
 
-function mintWsTicket(name) {
+function mintWsTicket(name, deviceId = null) {
   const t = crypto.randomBytes(18).toString("base64url");
-  wsTickets.set(t, { name, expires: Date.now() + 60_000 });
+  wsTickets.set(t, { name, deviceId, expires: Date.now() + 60_000 });
   return t;
 }
 
@@ -652,7 +827,7 @@ function takeWsTicket(t) {
   const e = wsTickets.get(t);
   if (!e) return null;
   wsTickets.delete(t); // single-use, even when expired
-  return e.expires >= Date.now() ? e.name : null;
+  return e.expires >= Date.now() ? { name: e.name, deviceId: e.deviceId || null } : null;
 }
 
 setInterval(() => {
@@ -751,16 +926,141 @@ async function route(req, res) {
     return json(403, { error: `refused: ${bad}` });
   }
 
-  const who = identify(req);
+  // --- House Device Pairing v1 routes (/v1/pair/*, /v1/auth/*, /v1/devices/*, /v1/whoami) ---
+  if (PAIRING_ENABLED && url.pathname.startsWith("/v1/")) {
+    const clientKey = req.socket?.remoteAddress || "127.0.0.1";
+    const parseJson = async () => {
+      const raw = await readBody(req);
+      if (!raw) return {};
+      try {
+        return JSON.parse(raw);
+      } catch {
+        throw new ProtocolError(400, "invalid_json", "Body is not valid JSON");
+      }
+    };
+    const sendPairingJson = (code, obj) => {
+      res.writeHead(code, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(JSON.stringify(obj));
+    };
+    try {
+      const p = url.pathname;
+      if (req.method === "POST" && p === "/v1/pair/init") {
+        return sendPairingJson(201, pairingEngine.initPairing(await parseJson(), { clientKey }));
+      }
+      if (req.method === "POST" && p === "/v1/pair/reveal") {
+        return sendPairingJson(200, pairingEngine.revealPairing(await parseJson()));
+      }
+      if (req.method === "POST" && p === "/v1/pair/vouch") {
+        const body = await parseJson();
+        const voucherToken = extractAuthHeader(req, "Voucher");
+        return sendPairingJson(200, pairingEngine.vouchPairing(body, { voucherToken, clientKey }));
+      }
+      const statusMatch = /^\/v1\/pair\/status\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (req.method === "GET" && statusMatch) {
+        return sendPairingJson(200, pairingEngine.getPairingStatus(statusMatch[1]));
+      }
+      if (req.method === "POST" && p === "/v1/auth/challenge") {
+        return sendPairingJson(200, pairingEngine.createAuthChallenge(await parseJson(), { clientKey }));
+      }
+      if (req.method === "POST" && p === "/v1/auth/verify") {
+        return sendPairingJson(200, pairingEngine.verifyAuthChallenge(await parseJson()));
+      }
+      const rotChMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/rotate\/challenge$/.exec(p);
+      if (req.method === "POST" && rotChMatch) {
+        return sendPairingJson(
+          200,
+          pairingEngine.createRotationChallenge({ device_id: rotChMatch[1] }, { clientKey }),
+        );
+      }
+      const rotMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/rotate$/.exec(p);
+      if (req.method === "POST" && rotMatch) {
+        const out = pairingEngine.rotateSeatKey({ ...(await parseJson()), device_id: rotMatch[1] });
+        dropDeviceStreams(rotMatch[1]);
+        return sendPairingJson(200, out);
+      }
+
+      // Authenticated pairing/device admin routes (Bearer session token)
+      const bearer = extractAuthHeader(req, "Bearer");
+      if (req.method === "GET" && p === "/v1/whoami") {
+        return sendPairingJson(200, pairingEngine.authenticateSession(bearer));
+      }
+      if (req.method === "GET" && p === "/v1/devices") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        return sendPairingJson(200, { devices: pairingEngine.listDevices(actor) });
+      }
+      if (req.method === "GET" && p === "/v1/pair/pending") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        return sendPairingJson(200, {
+          pending: pairingEngine.listPendingRequests(actor),
+          recent_aborted: pairingEngine.listRecentAttempts(actor),
+        });
+      }
+      if (req.method === "GET" && p === "/v1/pair/attempts") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        return sendPairingJson(200, { attempts: pairingEngine.listRecentAttempts(actor) });
+      }
+      if (req.method === "POST" && p === "/v1/pair/approve") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        return sendPairingJson(200, pairingEngine.approvePairing(await parseJson(), actor));
+      }
+      if (req.method === "POST" && p === "/v1/pair/deny") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        return sendPairingJson(200, pairingEngine.denyPairing(await parseJson(), actor));
+      }
+      if (req.method === "POST" && p === "/v1/pair/pending/clear") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        const body = await parseJson();
+        return sendPairingJson(200, pairingEngine.clearPendingRequests(actor, { app: body?.app || "chillacks" }));
+      }
+      if (req.method === "POST" && p === "/v1/pair/attempts/reset") {
+        const actor = pairingEngine.authenticateSession(bearer);
+        const body = await parseJson();
+        return sendPairingJson(200, pairingEngine.resetAbortedLimit(actor, { app: body?.app || "chillacks" }));
+      }
+      const revokeMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/revoke$/.exec(p);
+      if (req.method === "POST" && revokeMatch) {
+        const actor = pairingEngine.authenticateSession(bearer);
+        const body = await parseJson();
+        const out = pairingEngine.revokeDevice(revokeMatch[1], actor, { scope: body?.scope ?? "app" });
+        dropDeviceStreams(revokeMatch[1]);
+        return sendPairingJson(200, out);
+      }
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        return sendPairingJson(err.status, {
+          error: err.code,
+          message: err.message,
+          ...(err.extra || {}),
+        });
+      }
+      throw err;
+    }
+  }
+
+  let ident;
+  try {
+    ident = identifyWithMeta(req);
+  } catch (err) {
+    if (err instanceof ProtocolError) {
+      return json(err.status, { error: err.code, message: err.message });
+    }
+    throw err;
+  }
+  const who = ident ? ident.name : null;
+  const whoDeviceId = ident ? ident.deviceId : null;
   if (AUTH && !who) return json(401, { error: "unknown or missing token" });
 
   // --- POST /ws-ticket : mint a single-use 60s ticket for the ws door ------
-  // Authorized by the normal header token, so the long-lived secret stays in
-  // config files; only the disposable ticket ever appears in a tool call.
+  // Authorized by the normal header token or pairing Bearer session, so long-lived
+  // secrets stay out of tool calls; only the disposable ticket ever appears there.
   if (req.method === "POST" && url.pathname === "/ws-ticket") {
     if (AUTH && !who) return json(401, { error: "unknown or missing token" });
     if (!who && !AUTH) return json(400, { error: "ws tickets need identity; run the hub with tokens" });
-    const ticket = mintWsTicket(who);
+    const ticket = mintWsTicket(who, whoDeviceId);
     return json(200, {
       ticket, expires_in: 60,
       // Offer the constant marker FIRST so the 101 echoes `chillacks`, not
@@ -792,6 +1092,7 @@ async function route(req, res) {
       end: () => res.end(),
       joined: Date.now(),
       authed: Boolean(who),
+      deviceId: whoDeviceId,
       kind: "sse",
       // where the seat runs, as its listener says: the box's hostname and the client (claude, agy, codex, ...)
       box: streamTag(url.searchParams.get("box")),
@@ -808,7 +1109,15 @@ async function route(req, res) {
     // for a socket the ping is not writing to: while the ping runs the socket
     // is never idle, so keepalive does not arm and the retransmit limit rules.
     req.socket.setKeepAlive(true, 30_000);
-    const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch {} }, 25_000);
+    const ping = setInterval(() => {
+      if (m.deviceId && !isPairedDeviceStillValid(m.deviceId)) {
+        clearInterval(ping);
+        m.end();
+        dropStream(name, m);
+        return;
+      }
+      try { res.write(": ping\n\n"); } catch {}
+    }, 25_000);
     req.on("close", () => {
       clearInterval(ping);
       dropStream(name, m);
@@ -1157,14 +1466,27 @@ function upgradeRoute(req, socket, head) {
   const offered = String(req.headers["sec-websocket-protocol"] || "")
     .split(",").map((s) => s.trim()).filter(Boolean);
   let name = null;
+  let wsDeviceId = null;
   const selected = offered.includes("chillacks") ? "chillacks" : null;
   const ticketProto = offered.find((p) => p.startsWith("chillacks.ticket."));
   if (ticketProto) {
-    name = takeWsTicket(ticketProto.slice("chillacks.ticket.".length));
-    if (!name) return refuse(401, "bad, used, or expired ws ticket");
+    const tk = takeWsTicket(ticketProto.slice("chillacks.ticket.".length));
+    if (!tk) return refuse(401, "bad, used, or expired ws ticket");
+    name = tk.name;
+    wsDeviceId = tk.deviceId;
+    if (wsDeviceId && !isPairedDeviceStillValid(wsDeviceId)) {
+      return refuse(403, "device revoked or projection stale");
+    }
   } else {
-    const t = req.headers["x-chillacks-token"];
-    name = t ? tokenToName.get(t) ?? null : null;
+    let ident = null;
+    try {
+      ident = identifyWithMeta(req);
+    } catch (err) {
+      if (err instanceof ProtocolError) return refuse(err.status, err.code);
+      throw err;
+    }
+    name = ident ? ident.name : null;
+    wsDeviceId = ident ? ident.deviceId : null;
     if (!name && AUTH) return refuse(401, "unknown or missing token");
   }
   if (!name) {
@@ -1189,6 +1511,7 @@ function upgradeRoute(req, socket, head) {
     end,
     joined: Date.now(),
     authed: AUTH ? true : false,
+    deviceId: wsDeviceId,
     kind: "ws",
     box: streamTag(url.searchParams.get("box")),
     client: streamTag(url.searchParams.get("client")),
@@ -1196,7 +1519,15 @@ function upgradeRoute(req, socket, head) {
   addStream(name, m);
   socket.setKeepAlive(true, 30_000);
 
-  const ping = setInterval(() => { try { socket.write(WS_PING); } catch {} }, 25_000);
+  const ping = setInterval(() => {
+    if (m.deviceId && !isPairedDeviceStillValid(m.deviceId)) {
+      clearInterval(ping);
+      end();
+      dropStream(name, m);
+      return;
+    }
+    try { socket.write(WS_PING); } catch {}
+  }, 25_000);
   const state = { buf: Buffer.alloc(0) };
   socket.on("data", (chunk) => { if (wsConsume(state, chunk, socket)) end(); });
   const bye = () => {
@@ -1233,7 +1564,13 @@ server.listen(PORT, HOST, () => {
     `[chillacks] archive ${ARCHIVE} — ${restored} message(s) restored, next id ${seq + 1}`,
   );
   if (AUTH) {
-    console.error(`[chillacks] identity ENFORCED — ${tokenToName.size} agent(s) in ${TOKENS_FILE}`);
+    const parts = [];
+    if (LEGACY_TOKENS_ENABLED && tokenToName.size) parts.push(`${tokenToName.size} legacy token(s) in ${TOKENS_FILE}`);
+    if (PAIRING_ENABLED) {
+      const devCount = pairingStore.listDevices({ app: "chillacks", includeRevoked: false }).length;
+      parts.push(`device pairing (${devCount} active device(s), legacy=${LEGACY_TOKENS_ENABLED ? "on" : "off"})`);
+    }
+    console.error(`[chillacks] identity ENFORCED — ${parts.join(" + ") || "pairing enabled"}`);
   } else {
     console.error(
       `[chillacks] ⚠ NO IDENTITY: names are self-asserted, so any process on this ` +

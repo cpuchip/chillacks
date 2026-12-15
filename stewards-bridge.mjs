@@ -62,6 +62,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 const log = (...a) => console.error(`[stewards-bridge] ${new Date().toISOString()}`, ...a);
 function die(msg) { log(msg); process.exit(2); }
@@ -82,14 +83,16 @@ const ARCHIVE = process.env.CHILLACKS_ARCHIVE || path.join(os.homedir(), ".stewa
 const STATE_FILE = process.env.WAKE_STATE || path.join(ARCHIVE, "state", `stewards-bridge-${SEAT}.json`);
 
 // --- secrets, by name --------------------------------------------------------
-function readSeatToken() {
-  const file = process.env.CHILLACKS_TOKENS || path.join(ARCHIVE, "tokens.json");
-  try {
-    const v = JSON.parse(fs.readFileSync(file, "utf8"))[SEAT];
-    const t = typeof v === "string" ? v : v && v.token ? v.token : "";
-    if (t) return t;
-  } catch {}
-  return "";
+let hubAuth;
+try {
+  hubAuth = createChillacksClientAuth({
+    hub: HUB,
+    seat: SEAT,
+    archiveDir: ARCHIVE,
+    log: (m) => console.error(m),
+  });
+} catch (err) {
+  die(err.message);
 }
 function readMcpToken() {
   if (process.env.STEWARDS_MCP_TOKEN) return process.env.STEWARDS_MCP_TOKEN;
@@ -104,8 +107,6 @@ function readMcpToken() {
   } catch {}
   return "";
 }
-const SEAT_TOKEN = readSeatToken();
-if (!SEAT_TOKEN) die(`no token for seat ${SEAT} in the store`);
 const MCP_TOKEN = readMcpToken();
 if (!MCP_TOKEN) die("no MCP bearer (STEWARDS_MCP_TOKEN, or STEWARDS_MCP_TOKEN_FILE + STEWARDS_MCP_TOKEN_KEY)");
 
@@ -184,11 +185,10 @@ async function tool(name, args) {
 }
 
 // --- the room ----------------------------------------------------------------
-const hubHeaders = { "x-chillacks-token": SEAT_TOKEN };
 async function dm(to, text) {
-  const res = await fetch(`${HUB}/send`, {
+  const res = await hubAuth.fetch(`${HUB}/send`, {
     method: "POST",
-    headers: { ...hubHeaders, "content-type": "application/json" },
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({ to, text }),
   });
   const j = await res.json().catch(() => ({}));
@@ -400,7 +400,7 @@ async function inbound(msg) {
   await wake(key, "inbox", `[${SEAT} inbox] from ${msg.from} (#${msg.id}${groupNote(msg)}): ${String(msg.text).slice(0, 200)}`, null);
 }
 async function catchUp() {
-  const res = await fetch(`${HUB}/history?limit=200`, { headers: hubHeaders });
+  const res = await hubAuth.fetch(`${HUB}/history?limit=200`);
   if (!res.ok) return;
   const j = await res.json().catch(() => ({}));
   // A group DM is archived once with to null and the members in group; replayed here as this seat's own copy,
@@ -417,7 +417,9 @@ async function catchUp() {
   for (const m of mine.sort((a, b) => a.id - b.id)) if (m.id > state.lastDm) await inboundSafe(m);
 }
 async function listen() {
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=stewards`, { headers: hubHeaders });
+  const headers = await hubAuth.getHeaders();
+  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=stewards`, { headers, redirect: "error" });
+  if (res.status === 401) hubAuth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
   log(`${SEAT} holds its stream; waking ${WAKE_TO}`);
   await catchUp();
@@ -448,6 +450,10 @@ async function roomLoop() {
   let delay = 1000;
   for (;;) {
     try { await listen(); delay = 1000; } catch (e) {
+      if (e instanceof SeatKeyRefusedError) {
+        log(`room: key refused (${e.code}); stopping`);
+        process.exit(5);
+      }
       log(`room: ${e.message}; retry in ${delay} ms`);
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 15_000);

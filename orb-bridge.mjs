@@ -28,6 +28,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { label, num, groupOf } from "./frame.mjs";
+import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 export function render(m, seat = process.env.CHILLACKS_AGENT || "") {
   const scope = m.to ? "DM" : m.channel ? `#${label(m.channel)}` : "room";
@@ -289,33 +290,30 @@ function main() {
   const STATE = path.join(ARCHIVE, "logs", `orb-${SEAT}.json`);
   const log = (s) => console.error(`[orb-bridge] ${new Date().toISOString()} ${SEAT}: ${s}`);
 
-  function readToken() {
-    // A token file that was named and cannot be read is fatal: falling through would pick up a token inherited
-    // from whoever launched this process, and the hub would then accept this seat's words as that seat's.
-    const f = process.env.CHILLACKS_TOKEN_FILE;
-    if (f) {
-      let t = "";
-      try { t = fs.readFileSync(f, "utf8").trim(); } catch {}
-      if (!t) {
-        console.error(`CHILLACKS_TOKEN_FILE is set and holds no readable token (${f}); refusing to fall back to another token`);
-        process.exit(2);
-      }
-      return t;
-    }
-    try {
-      const d = JSON.parse(fs.readFileSync(process.env.CHILLACKS_TOKENS || path.join(ARCHIVE, "tokens.json"), "utf8"));
-      const v = d[SEAT];
-      const t = typeof v === "string" ? v : v && v.token ? v.token : "";
-      if (t) return t;
-    } catch {}
-    return process.env.CHILLACKS_TOKEN || "";
-  }
-  const TOKEN = readToken();
-  if (!TOKEN) {
-    console.error(`[orb-bridge] no chillacks token for seat ${SEAT}`);
+  let auth;
+  try {
+    auth = createChillacksClientAuth({
+      hub: HUB,
+      seat: SEAT,
+      archiveDir: ARCHIVE,
+      log: (m) => console.error(m),
+    });
+  } catch (err) {
+    console.error(`[orb-bridge] ${err.message}`);
     process.exit(2);
   }
-  const headers = { "x-chillacks-token": TOKEN };
+  if (process.argv.includes("--vouch")) {
+    auth.vouch()
+      .then((res) => {
+        log(`vouched device ${res.deviceId} (${res.fingerprint}); 15-min session verified`);
+        process.exit(0);
+      })
+      .catch((err) => {
+        console.error(`[orb-bridge] --vouch failed: ${err.message}`);
+        process.exit(1);
+      });
+    return;
+  }
 
   const readState = () => {
     try { return JSON.parse(fs.readFileSync(STATE, "utf8")); } catch { return {}; }
@@ -363,7 +361,9 @@ function main() {
   // --- the stream, retrying forever, same shape as channel.mjs and agy-bridge.mjs --------
   let refused = 0;
   async function listen() {
+    const headers = await auth.getHeaders();
     const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=orb`, { headers, redirect: "error" });
+    if (res.status === 401) auth.invalidate();
     if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`stream ${res.status}`), { auth: true });
     if (!res.ok) throw new Error(`stream ${res.status}`);
     refused = 0;
@@ -398,6 +398,10 @@ function main() {
         await listen();
         delay = 1000;
       } catch (e) {
+        if (e instanceof SeatKeyRefusedError) {
+          log(`the hub refuses this seat's key (${e.code}); stopping`);
+          process.exit(5);
+        }
         if (e.auth && ++refused >= 3) {
           log("the hub refuses this seat's token; stopping");
           process.exit(5);

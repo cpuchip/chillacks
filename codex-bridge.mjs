@@ -34,6 +34,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { groupOf } from "./frame.mjs";
+import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 const SEAT = process.env.CHILLACKS_AGENT || "";
 if (!SEAT) {
@@ -46,27 +47,29 @@ const HUB =
 const CWD = process.env.CODEX_CWD || process.cwd();
 const STARTED = Date.now();
 
-function readToken() {
-  // The store first, by seat name. A CHILLACKS_TOKEN inherited from the shell that
-  // launched us is usually the LAUNCHING seat's (a Claude session started by
-  // launch.ps1 exports its own), and the hub answers 403 "token is for X, not
-  // <seat>" to a stream opened with it. The environment is the fallback only.
-  const dir = process.env.CHILLACKS_ARCHIVE || path.join(os.homedir(), ".stewards", "chillacks");
-  const file = process.env.CHILLACKS_TOKENS || path.join(dir, "tokens.json");
-  try {
-    const d = JSON.parse(fs.readFileSync(file, "utf8"));
-    const v = d[SEAT];
-    const t = typeof v === "string" ? v : v && v.token ? v.token : "";
-    if (t) return t;
-  } catch {}
-  return process.env.CHILLACKS_TOKEN || "";
-}
-const TOKEN = readToken();
-if (!TOKEN) {
-  console.error(`[codex-bridge] no token for seat ${SEAT}; mint it: node tokens.mjs add ${SEAT}`);
+const ARCHIVE_DIR = process.env.CHILLACKS_ARCHIVE || path.join(os.homedir(), ".stewards", "chillacks");
+let auth;
+try {
+  auth = createChillacksClientAuth({
+    hub: HUB,
+    seat: SEAT,
+    archiveDir: ARCHIVE_DIR,
+    log: (m) => console.error(m),
+  });
+} catch (err) {
+  console.error(`[codex-bridge] ${err.message}`);
   process.exit(2);
 }
-const headers = { "x-chillacks-token": TOKEN };
+if (process.argv.includes("--vouch")) {
+  try {
+    const res = await auth.vouch();
+    console.error(`[codex-bridge] ${SEAT}: vouched device ${res.deviceId} (${res.fingerprint}); 15-min session verified`);
+    process.exit(0);
+  } catch (err) {
+    console.error(`[codex-bridge] --vouch failed: ${err.message}`);
+    process.exit(1);
+  }
+}
 // One listener per seat: leave a pid file so a launcher can stop a previous bridge
 // for this seat instead of two of them fighting for the stream (the hub evicts the
 // older stream on reconnect, and both retry forever).
@@ -208,7 +211,9 @@ function render(msg) {
 
 // --- the stream, retrying forever, same shape as channel.mjs -----------------
 async function listen(thread) {
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=codex`, { headers });
+  const headers = await auth.getHeaders();
+  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=codex`, { headers, redirect: "error" });
+  if (res.status === 401) auth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
   console.error(`[codex-bridge] ${SEAT} joined the room as its listener; forwarding to thread ${thread}`);
   const reader = res.body.getReader();
@@ -243,6 +248,10 @@ async function run() {
       await listen(thread);
       delay = 1000;
     } catch (e) {
+      if (e instanceof SeatKeyRefusedError) {
+        console.error(`[codex-bridge] ${SEAT}: key refused (${e.code}); stopping`);
+        process.exit(5);
+      }
       console.error(`[codex-bridge] ${SEAT}: ${e.message}; retry in ${delay} ms`);
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 15_000);
