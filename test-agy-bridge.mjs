@@ -283,7 +283,7 @@ try {
 
   // Test 6 (T369): every turn the bridge writes to agy is logged as "turn start", with the room message id when the
   // turn is one, and the queue left behind it; the intro of a new conversation (never a room message) is logged too.
-  // The hung-turn watcher (private-lepton agy-turn-watch, T356) times turns from these lines.
+  // A hung-turn watcher (T356) times turns from these lines.
   {
     clearEvents();
     const intro = path.join(TMP, "intro.txt");
