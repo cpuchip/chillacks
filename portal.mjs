@@ -42,6 +42,7 @@ import {
   clearCookieHeader,
   makeNtfy,
 } from "./portal-auth.mjs";
+import { createConvIndex, CLIENT_LIB } from "./conv.mjs";
 
 const SEAT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_BODY = 200_000;
@@ -500,7 +501,7 @@ const ROOM_PAGE = /* html */ `<!doctype html>
 <style>
   :root{
     --bg:#131217; --panel:#1b1a21; --line:#2a2833; --ink:#e8e2d9; --dim:#8d8798;
-    --warm:#e0a458; --me:#7fc9a8; --dm:#c9a8e0; --ack:#5f5a6e; --all:#6e9fc9;
+    --warm:#e0a458; --me:#7fc9a8; --dm:#c9a8e0; --ack:#5f5a6e; --all:#6e9fc9; --bad:#e07a74;
   }
   *{box-sizing:border-box;margin:0}
   body{background:var(--bg);color:var(--ink);font:14px/1.45 ui-sans-serif,system-ui,sans-serif;
@@ -513,8 +514,33 @@ const ROOM_PAGE = /* html */ `<!doctype html>
   header nav a.on{color:var(--ink);border-color:var(--warm)}
   .chip{border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;
         color:var(--dim);cursor:pointer;background:none;font-family:inherit}
-  .chip.on{color:var(--ink);border-color:var(--warm)}
   main{flex:1;display:flex;min-height:0}
+  #side{width:260px;flex:none;border-right:1px solid var(--line);padding:8px 6px 16px;overflow-y:auto;
+        background:var(--panel);font-size:13px}
+  #side h2{font-size:10.5px;letter-spacing:.14em;color:var(--dim);margin:14px 6px 4px;font-weight:600}
+  .crow{padding:4px 8px;border-radius:6px;cursor:pointer;outline:none}
+  .crow:hover,.crow:focus-visible{background:#24222b}
+  .crow.on{background:#2c2934;box-shadow:inset 2px 0 0 var(--warm)}
+  .crow .top{display:flex;gap:6px;align-items:center}
+  .crow .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .crow .sub{color:var(--dim);font-size:11px;margin-left:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .crow.dim .name{color:#bdb6c6}
+  .dot{width:10px;font-size:10px;color:var(--dim)}.dot.live{color:var(--me)}
+  .n{background:var(--warm);color:#131217;border-radius:999px;font-size:10.5px;font-weight:700;padding:0 6px}
+  .crow.dim .n{background:var(--ack);color:var(--ink)}
+  .tiny{font-size:10.5px;padding:1px 6px;border-radius:4px}
+  .linkish{background:none;border:none;color:var(--dim);font:inherit;font-size:12px;cursor:pointer;padding:4px 8px;text-align:left}
+  .linkish:hover{color:var(--ink)}
+  #newgroup{display:flex;gap:4px;margin:4px 6px}
+  #newgroup input{flex:1;min-width:0}
+  #side ul{list-style:none;margin:0 8px}
+  #side li{padding:1.5px 0}
+  #side li .sub{color:var(--dim);font-size:11px}
+  #conv{flex:1;display:flex;flex-direction:column;min-width:0}
+  #chead{padding:8px 14px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:2px}
+  #ctitle{font-weight:600}
+  #csub,#cextra{font-size:12px;color:var(--dim);overflow-wrap:anywhere}
+  #cextra a{color:var(--warm);cursor:pointer}
   #feed{flex:1;overflow-y:auto;padding:10px 12px 4px}
   .msg{padding:5px 8px;border-radius:6px;margin-bottom:2px}
   .msg:hover{background:var(--panel)}
@@ -524,150 +550,341 @@ const ROOM_PAGE = /* html */ `<!doctype html>
   .badge{border-radius:4px;padding:0 6px;font-size:10px;letter-spacing:.06em}
   .text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:1px}
   .msg.ack{opacity:.55}.msg.ack .text{font-style:italic}
-  aside{width:230px;border-left:1px solid var(--line);padding:10px;overflow-y:auto;background:var(--panel);
-        font-size:12.5px}
-  aside h2{font-size:10.5px;letter-spacing:.14em;color:var(--dim);margin:10px 0 4px;font-weight:600}
-  aside ul{list-style:none}
-  aside li{padding:1.5px 0;color:var(--ink)}
-  aside .sub{color:var(--dim);font-size:11px}
-  #newgroup{display:flex;gap:4px;margin-top:4px}
-  #newgroup input{flex:1;min-width:0}
-  footer{display:flex;gap:6px;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel)}
+  footer{display:flex;flex-direction:column;gap:4px;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel)}
+  #who{font-size:12px;color:var(--dim)}
+  #who.join{color:var(--warm)}
+  .compose{display:flex;gap:6px}
+  #err{font-size:12px;color:var(--bad)}
   select,input,textarea,button{background:var(--bg);color:var(--ink);border:1px solid var(--line);
         border-radius:6px;font:inherit;padding:6px 8px}
   textarea{flex:1;resize:none;height:38px}
   button{cursor:pointer}
   button.warm{border-color:var(--warm);color:var(--warm)}
-  #aside-toggle{display:none}
+  :focus-visible{outline:2px solid var(--warm);outline-offset:1px}
+  #drawer{display:none}
   @media (max-width:720px){
-    aside{position:fixed;right:0;top:41px;bottom:0;transform:translateX(100%);transition:transform .18s;z-index:2}
-    aside.open{transform:none}
-    #aside-toggle{display:block;margin-left:auto}
+    #side{position:fixed;left:0;top:41px;bottom:0;width:84vw;max-width:300px;transform:translateX(-100%);
+          transition:transform .18s;z-index:3;box-shadow:4px 0 18px #0008}
+    #side.open{transform:none}
+    #drawer{display:inline-block}
   }
+  @media (prefers-reduced-motion:reduce){#side{transition:none}}
 </style>
 <header>
+  <button class="chip" id="drawer" aria-label="conversations" aria-controls="side">&#9776;</button>
   <h1>CHILLACKS</h1>
   <nav><a href="/" class="on">Room</a><a href="/seats">Seats</a><a href="/sessions">Sessions</a></nav>
-  <div id="chips"></div>
-  <button class="chip" id="aside-toggle">room &#9656;</button>
 </header>
 <main>
-  <div id="feed"></div>
-  <aside id="aside">
-    <h2>PRESENT</h2><ul id="members"></ul>
-    <h2>WORKING GROUPS</h2><ul id="channels"></ul>
-    <div id="newgroup"><input id="gname" placeholder="new group"><button id="gjoin">join</button></div>
+  <nav id="side" aria-label="conversations">
+    <div id="all-row"></div>
+    <h2>DIRECT MESSAGES</h2><div id="dms"></div>
+    <h2>CHANNELS</h2><div id="chans"></div>
+    <div id="newgroup"><input id="gname" placeholder="join or start a channel" aria-label="channel name"><button id="gjoin">join</button></div>
+    <h2>BETWEEN AGENTS</h2><div id="agents"></div>
     <h2>CLAIMS</h2><ul id="claims"></ul>
-  </aside>
+  </nav>
+  <section id="conv">
+    <div id="chead"><div id="ctitle"></div><div id="csub"></div><div id="cextra"></div></div>
+    <div id="feed" aria-live="polite"></div>
+    <footer>
+      <div id="who"></div>
+      <div class="compose">
+        <textarea id="text" aria-label="message" placeholder="message... (Enter sends, Shift+Enter newline)"></textarea>
+        <button class="warm" id="send">send</button>
+      </div>
+      <div id="err" role="status"></div>
+    </footer>
+  </section>
 </main>
-<footer>
-  <select id="dest"><option value="">#all</option></select>
-  <textarea id="text" placeholder="message... (Enter sends, Shift+Enter newline)"></textarea>
-  <button class="warm" id="send">send</button>
-</footer>
 <script>
+${CLIENT_LIB}
 const $=s=>document.querySelector(s);
-const feed=$("#feed"), chipsEl=$("#chips"), destEl=$("#dest");
-let ME="michael", filter="ALL";
-const scopes=new Map();
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;};
+const DOT=" "+String.fromCharCode(183)+" ";
+let ME="michael";
+let convs=new Map(), seats=[], roster={members:[],seats:{},channels:{},status:{},claims:{}};
+let current=null, loading=false, pending=[], oldestId=null, newestId=0;
+const rendered=new Set();
+const expanded=new Set();
+const LS={
+  get(k,d){try{const v=localStorage.getItem("chillacks."+k);return v?JSON.parse(v):d;}catch(e){return d;}},
+  set(k,v){try{localStorage.setItem("chillacks."+k,JSON.stringify(v));}catch(e){}}
+};
+let readMap=LS.get("read",null);
+const backMap=LS.get("back",{});
+const seatCache=LS.get("seats",{});
+
+const hasMe=key=>convMembers(key).includes(ME);
+const online=()=>new Set(roster.members||[]);
+const dmKey=n=>convKey({from:ME,to:n});
+function labelFor(key){
+  const k=convKind(key);
+  if(k==="all") return "All";
+  if(k==="channel") return key;
+  const others=convMembers(key).filter(n=>n!==ME);
+  if(!hasMe(key)) return convMembers(key).join(", ");
+  return others.length?others.join(", "):ME;
+}
+function seatInfo(n){
+  const s=roster.seats&&roster.seats[n];
+  if(s&&(s.box||s.client)&&JSON.stringify(seatCache[n])!==JSON.stringify({box:s.box,client:s.client})){
+    seatCache[n]={box:s.box,client:s.client}; LS.set("seats",seatCache);
+  }
+  return seatCache[n]||null;
+}
+const where=n=>{const i=seatInfo(n);return i?[i.box,i.client].filter(Boolean).join(DOT):"";};
+function unreadOf(key){return unreadCount(convs.get(key),readMap?readMap[key]:0);}
+function markRead(key){const c=convs.get(key);if(!c||!readMap)return;if(readMap[key]!==c.last_id){readMap[key]=c.last_id;LS.set("read",readMap);}}
+
+function rowEl(key,text,o){
+  o=o||{};
+  const r=el("div","crow"+(key===current?" on":"")+(o.dim?" dim":""));
+  r.tabIndex=0; r.setAttribute("role","button"); r.dataset.key=key;
+  const top=el("div","top");
+  if(o.dot!=null){const d=el("span","dot"+(o.dot?" live":""),String.fromCharCode(o.dot?9679:9675));d.title=o.dot?"online":"offline";top.append(d);}
+  top.append(el("span","name",text));
+  const n=unreadOf(key);
+  if(n){const b=el("span","n",n>=TAIL_MAX?TAIL_MAX+"+":String(n));b.title=n+" unread";top.append(b);}
+  if(o.extra) top.append(o.extra);
+  r.append(top);
+  if(o.sub) r.append(el("div","sub",o.sub));
+  if(o.title) r.title=o.title;
+  r.onclick=()=>openConv(key);
+  r.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openConv(key);}};
+  return r;
+}
+function folded(name,fresh,old,make){
+  const out=fresh.map(make);
+  if(old.length){
+    const open=expanded.has(name);
+    const b=el("button","linkish",(open?"hide older":"show older")+" ("+old.length+")");
+    b.onclick=()=>{open?expanded.delete(name):expanded.add(name);renderSide();};
+    out.push(b);
+    if(open) for(const x of old) out.push(make(x));
+  }
+  return out;
+}
+function renderSide(){
+  const on=online(), nowMs=Date.now();
+  $("#all-row").replaceChildren(rowEl("all","All"));
+  // Direct messages: group DMs with you, newest first, then one row per seat ever seen, online first.
+  const mine=[...convs.values()].filter(c=>c.kind==="group"&&hasMe(c.key)).sort((a,b)=>b.last_id-a.last_id);
+  const names=new Map();
+  for(const s of seats) names.set(s.name,s.last_ts);
+  for(const n of on) if(!names.has(n)) names.set(n,new Date(nowMs).toISOString());
+  for(const c of convs.values()) if(c.kind==="dm"&&hasMe(c.key)) for(const n of c.members) if(!names.has(n)) names.set(n,c.last_ts);
+  names.delete(ME); names.delete("chillacks");
+  const seatRows=[...names].map(([name,ts])=>{const c=convs.get(dmKey(name));return {name,ts:(c&&c.last_ts&&(!ts||c.last_ts>ts))?c.last_ts:ts};});
+  const live=seatRows.filter(s=>on.has(s.name)).sort((a,b)=>a.name.localeCompare(b.name));
+  const rest=foldIdle(seatRows.filter(s=>!on.has(s.name)),nowMs,s=>s.ts);
+  const seatRow=s=>{const st=roster.status&&roster.status[s.name];return rowEl(dmKey(s.name),s.name,{dot:on.has(s.name),sub:where(s.name),title:st&&st.text?st.text:""});};
+  $("#dms").replaceChildren(
+    ...mine.map(c=>rowEl(c.key,labelFor(c.key),{sub:"group of "+c.members.length})),
+    ...live.map(seatRow),
+    ...folded("dms",rest.fresh,rest.old,seatRow));
+  // Channels: the working groups the hub has now, and any the archive remembers.
+  const chans=new Map();
+  for(const c of convs.values()) if(c.kind==="channel") chans.set(c.key.slice(1),c.last_ts);
+  for(const c of Object.keys(roster.channels||{})) if(!chans.has(c)) chans.set(c,new Date(nowMs).toISOString());
+  const live2=[...chans].filter(([c])=>roster.channels&&roster.channels[c]).map(([c,ts])=>({c,ts}));
+  const gone=foldIdle([...chans].filter(([c])=>!(roster.channels&&roster.channels[c])).map(([c,ts])=>({c,ts})),nowMs,x=>x.ts);
+  const chanRow=x=>{
+    const mem=(roster.channels&&roster.channels[x.c])||[];
+    const joined=mem.includes(ME);
+    const b=el("button","tiny",joined?"leave":"join");
+    b.onclick=e=>{e.stopPropagation();channelAction(joined?"leave":"join",x.c);};
+    return rowEl("#"+x.c,"# "+x.c,{sub:mem.length?mem.length+" member"+(mem.length===1?"":"s"):"no members now",extra:b});
+  };
+  $("#chans").replaceChildren(...live2.sort((a,b)=>a.c.localeCompare(b.c)).map(chanRow),...folded("chans",gone.fresh,gone.old,chanRow));
+  // Between agents: one row per set of seats that talked without you, newest first.
+  const ag=foldIdle([...convs.values()].filter(c=>(c.kind==="dm"||c.kind==="group")&&!hasMe(c.key)),nowMs,c=>c.last_ts);
+  const agRow=c=>rowEl(c.key,c.members.join(", "),{dim:true,sub:c.count+" message"+(c.count===1?"":"s")});
+  $("#agents").replaceChildren(...folded("agents",ag.fresh,ag.old,agRow));
+  $("#claims").replaceChildren(...Object.entries(roster.claims||{}).map(([r0,c])=>{const li=el("li",null,r0);li.append(el("div","sub","held by "+c.by));return li;}));
+}
+let convsTimer=null;
+function scheduleConvs(){clearTimeout(convsTimer);convsTimer=setTimeout(()=>{loadConvs().then(()=>{renderSide();renderHead();}).catch(()=>{});},1500);}
+let sideQueued=false;
+function scheduleSide(){if(sideQueued)return;sideQueued=true;setTimeout(()=>{sideQueued=false;renderSide();},120);}
 
 function scopeOf(m){
   if(m.kind==="ack") return "ack";
-  if(m.to) return (m.from===ME||m.to===ME)?"dm:me":"dm";
+  if(Array.isArray(m.group)) return "group";
+  if(m.to) return "dm";
   if(m.channel) return "#"+m.channel;
   return "#all";
 }
 function badgeColor(s){
   if(s==="#all") return "var(--all)";
-  if(s.startsWith("dm")) return "var(--dm)";
+  if(s==="dm"||s==="group") return "var(--dm)";
   if(s==="ack") return "var(--ack)";
   let h=0; for(const c of s) h=(h*31+c.charCodeAt(0))%360;
   return "hsl("+h+" 45% 62%)";
 }
-function addChip(label){
-  if(scopes.has(label)) return;
-  scopes.set(label,1);
-  const b=document.createElement("button");
-  b.className="chip"+(label==="ALL"?" on":""); b.textContent=label;
-  b.onclick=()=>{filter=label;[...chipsEl.children].forEach(c=>c.classList.toggle("on",c===b));render();};
-  chipsEl.appendChild(b);
-}
-addChip("ALL");
-
-const msgs=[];
-function row(m){
+function msgRow(m){
   const s=scopeOf(m);
-  const div=document.createElement("div");
-  div.className="msg"+(m.kind==="ack"?" ack":"");
-  div.dataset.scope=s;
-  const meta=document.createElement("div"); meta.className="meta";
-  const t=document.createElement("span"); t.textContent=(m.ts||"").slice(11,19);
-  const f=document.createElement("span"); f.className="from"+(m.from===ME?" me":""); f.textContent=m.from;
-  const b=document.createElement("span"); b.className="badge";
-  b.textContent=m.to?("-> "+m.to):(s==="ack"?"ack #"+m.ref:s);
-  b.style.color=badgeColor(s); b.style.border="1px solid "+badgeColor(s);
-  const id=document.createElement("span"); id.textContent="#"+m.id; id.style.opacity=.5;
-  meta.append(t,f,b,id);
-  const tx=document.createElement("div"); tx.className="text"; tx.textContent=m.text;
-  div.append(meta,tx);
+  const div=el("div","msg"+(m.kind==="ack"?" ack":""));
+  div.dataset.id=m.id;
+  const meta=el("div","meta");
+  meta.append(el("span",null,(m.ts||"").slice(11,19)),el("span","from"+(m.from===ME?" me":""),m.from));
+  if(current==="all"||m.kind){
+    const label=s==="group"?"-> "+m.group.join(", "):m.to?(s==="ack"?"ack #"+m.ref+" -> "+m.to:"-> "+m.to):(m.kind&&m.kind!=="ack"?m.kind:s);
+    const b=el("span","badge",label);b.style.color=badgeColor(s);b.style.border="1px solid "+badgeColor(s);meta.append(b);
+  }
+  const id=el("span",null,"#"+m.id);id.style.opacity=.5;meta.append(id);
+  div.append(meta,el("div","text",m.text));
   return div;
 }
-function visible(m){
-  if(filter==="ALL") return true;
-  const s=scopeOf(m);
-  if(filter==="DM") return s.startsWith("dm");
-  return s===filter;
+function appendLive(m){
+  if(rendered.has(m.id)||m.id<=newestId) return;
+  rendered.add(m.id); newestId=m.id;
+  const feed=$("#feed");
+  const atBottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+  feed.append(msgRow(m));
+  if(atBottom||m.from===ME) feed.scrollTop=feed.scrollHeight;
 }
-function render(){
-  feed.replaceChildren(...msgs.filter(visible).map(row));
-  feed.scrollTop=feed.scrollHeight;
-}
-function ingest(m,live){
-  msgs.push(m); if(msgs.length>500) msgs.shift();
-  const s=scopeOf(m);
-  addChip(s.startsWith("dm")?"DM":s);
-  if(live){ if(visible(m)){feed.appendChild(row(m));feed.scrollTop=feed.scrollHeight;} }
-}
-const es=new EventSource("/events");
-let primed=false; const pre=[];
-es.onmessage=e=>{const m=JSON.parse(e.data); if(!primed){pre.push(m);clearTimeout(window.__p);window.__p=setTimeout(()=>{primed=true;pre.forEach(x=>ingest(x,false));render();},250);}else ingest(m,true);};
 
+function renderHead(){
+  const key=current, k=convKind(key);
+  $("#ctitle").textContent=k==="channel"?key:labelFor(key);
+  let sub="";
+  const extra=[];
+  if(k==="all") sub="Everything sent in the room. A message here goes to #all, everyone.";
+  else if(k==="channel"){const mem=(roster.channels&&roster.channels[key.slice(1)])||[];sub=mem.length?"members: "+mem.join(", "):"no members now";}
+  else if(!hasMe(key)) sub="Between agents. Read only until you write; your message starts a group DM with them.";
+  else if(k==="dm"){
+    const n=convMembers(key).filter(x=>x!==ME)[0]||ME;
+    sub=[online().has(n)?"online":"offline",where(n)].filter(Boolean).join(DOT);
+    const st=roster.status&&roster.status[n]; if(st&&st.text) sub+=" | status: "+st.text;
+  } else {
+    sub="Group DM: "+listNames(convMembers(key).map(n=>n===ME?"you":n));
+    const c=convs.get(key);
+    if(c&&c.replies) extra.push(el("span",null,"Seat replies since you started it: "+c.replies.group+" to the whole group, "+c.replies.direct+" only to you."));
+  }
+  if(backMap[key]){
+    const a=el("a",null,"back to "+labelFor(backMap[key]));
+    a.tabIndex=0; a.onclick=()=>openConv(backMap[key]);
+    a.onkeydown=e=>{if(e.key==="Enter")openConv(backMap[key]);};
+    extra.unshift(a);
+  }
+  $("#csub").textContent=sub;
+  const x=$("#cextra"); x.replaceChildren();
+  extra.forEach((e,i)=>{if(i)x.append(el("span",null," | "));x.append(e);});
+}
+function renderWho(){
+  const t=sendTargetFor(current,ME);
+  const w=$("#who"); w.textContent=t.label; w.className=t.join?"join":"";
+  $("#send").disabled=Boolean(t.over);
+}
+
+async function openConv(key){
+  current=key; LS.set("open",key);
+  rendered.clear(); oldestId=null; newestId=0; pending=[];
+  $("#feed").replaceChildren(); $("#err").textContent="";
+  $("#side").classList.remove("open");
+  renderHead(); renderWho(); renderSide();
+  await loadPage(false);
+  if(current===key){markRead(key);renderSide();}
+}
+async function loadPage(earlier){
+  const key=current;
+  loading=true;
+  try{
+    const q=new URLSearchParams({conv:key,limit:"100"});
+    if(earlier&&oldestId!=null) q.set("before",String(oldestId));
+    const r=await fetch("/history?"+q.toString());
+    if(r.status===401){location.reload();return;}
+    const j=await r.json();
+    if(key!==current) return;
+    const feed=$("#feed");
+    const msgs=(j.messages||[]).filter(m=>!rendered.has(m.id));
+    msgs.forEach(m=>rendered.add(m.id));
+    if(msgs.length){oldestId=Math.min(oldestId==null?Infinity:oldestId,msgs[0].id);newestId=Math.max(newestId,msgs[msgs.length-1].id);}
+    const old=$("#more"); if(old) old.remove();
+    const nodes=msgs.map(msgRow);
+    if(earlier){const h=feed.scrollHeight;feed.prepend(...nodes);feed.scrollTop=feed.scrollHeight-h;}
+    else{feed.append(...nodes);feed.scrollTop=feed.scrollHeight;}
+    if(j.more){const b=el("button","linkish","load earlier");b.id="more";b.onclick=()=>loadPage(true);feed.prepend(b);}
+  }catch(e){$("#err").textContent="could not load this conversation";}
+  finally{
+    if(key===current){loading=false;const p=pending;pending=[];p.forEach(appendLive);}
+  }
+}
+
+function onEvent(m){
+  if(!m||m.id==null) return;
+  const key=convKey(m);
+  for(const k of key==="all"?["all"]:["all",key]){
+    let c=convs.get(k);
+    if(!c){c=newConv(k);convs.set(k,c);}
+    bumpConv(c,m,ME);
+  }
+  if(m.from&&m.from!==ME){const s=seats.find(x=>x.name===m.from);if(s)s.last_ts=m.ts;else seats.push({name:m.from,last_ts:m.ts});}
+  // a conversation you are in: refetch the index soon, for the group reply counts the server keeps
+  if(convMembers(key).includes(ME)) scheduleConvs();
+  if(current==="all"||current===key){
+    if(loading) pending.push(m); else appendLive(m);
+    if(document.visibilityState==="visible") markRead(current);
+  }
+  scheduleSide();
+}
+
+async function loadConvs(){
+  const r=await fetch("/conversations");
+  if(r.status===401){location.reload();return;}
+  const j=await r.json();
+  ME=j.me||ME;
+  convs=new Map((j.convs||[]).map(c=>[c.key,c]));
+  seats=j.seats||[];
+  if(!readMap){readMap={};for(const c of convs.values())readMap[c.key]=c.last_id;LS.set("read",readMap);}
+}
 async function state(){
   try{
     const r=await fetch("/state");
     if(r.status===401){location.reload();return;}
-    const j=await r.json(); ME=j.me||ME;
-    $("#members").replaceChildren(...(j.members||[]).map(n=>{const li=document.createElement("li");li.textContent=n+(n===ME?" (you)":"");if(n===ME)li.style.color="var(--me)";return li;}));
-    const chans=Object.entries(j.channels||{});
-    $("#channels").replaceChildren(...(chans.length?chans.map(([c,m])=>{const li=document.createElement("li");li.textContent="#"+c;const s=document.createElement("div");s.className="sub";s.textContent=m.join(", ");li.appendChild(s);return li;}):[Object.assign(document.createElement("li"),{textContent:"(none forming)",className:"sub"})]));
-    $("#claims").replaceChildren(...(Object.entries(j.claims||{}).map(([r0,c])=>{const li=document.createElement("li");li.textContent=r0;const s=document.createElement("div");s.className="sub";s.textContent="held by "+c.by;li.appendChild(s);return li;})));
-    const cur=destEl.value;
-    const mkOpt=(v,l)=>{const o=document.createElement("option");o.value=v;o.textContent=l;return o;};
-    const opts=[mkOpt("","#all")];
-    for(const [c] of chans) opts.push(mkOpt("#"+c,"#"+c));
-    for(const n of j.members||[]) if(n!==ME) opts.push(mkOpt("@"+n,"DM "+n));
-    destEl.replaceChildren(...opts);
-    if([...destEl.options].some(o=>o.value===cur)) destEl.value=cur;
-  }catch{}
+    roster=await r.json(); ME=roster.me||ME;
+    scheduleSide(); renderHead();
+  }catch(e){}
 }
-state(); setInterval(state,5000);
-
+async function channelAction(action,c){
+  await fetch("/channel",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:action,channel:c})});
+  state();
+}
 async function send(){
   const text=$("#text").value.trim(); if(!text) return;
-  const d=destEl.value; const body={text};
-  if(d.startsWith("@")) body.to=d.slice(1); else if(d.startsWith("#")) body.channel=d.slice(1);
-  const r=await fetch("/send",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+  const from=current, t=sendTargetFor(from,ME);
+  if(t.over){$("#err").textContent=t.label;return;}
+  $("#err").textContent="";
+  const r=await fetch("/send",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(Object.assign({text:text},t.body))});
   if(r.status===401){location.reload();return;}
-  if(r.ok) $("#text").value="";
+  let j={}; try{j=await r.json();}catch(e){}
+  if(!r.ok){$("#err").textContent="not sent: "+(j.error||("status "+r.status));return;}
+  $("#text").value="";
+  if(t.join){
+    const nk=convKey({from:ME,to:t.body.to,group:j.group});
+    backMap[nk]=from; LS.set("back",backMap);
+    openConv(nk);
+  }
 }
 $("#send").onclick=send;
 $("#text").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}});
-$("#gjoin").onclick=async()=>{
-  const c=$("#gname").value.trim(); if(!c) return;
-  await fetch("/channel",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:"join",channel:c})});
-  $("#gname").value=""; state();
-};
-$("#aside-toggle").onclick=()=>$("#aside").classList.toggle("open");
+$("#gjoin").onclick=async()=>{const c=$("#gname").value.trim();if(!c)return;await channelAction("join",c);$("#gname").value="";};
+$("#drawer").onclick=()=>$("#side").classList.toggle("open");
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&current){markRead(current);renderSide();}});
+
+(async()=>{
+  await state();
+  try{await loadConvs();}catch(e){}
+  const start=LS.get("open","all");
+  await openConv(convs.has(start)||convKind(start)!=="all"?start:"all");
+  let opened=false;
+  const es=new EventSource("/events");
+  es.onopen=()=>{if(opened){loadConvs().then(()=>{renderSide();renderHead();}).catch(()=>{});}opened=true;};
+  es.onmessage=e=>{try{onEvent(JSON.parse(e.data));}catch(x){}};
+  setInterval(state,5000);
+  setInterval(()=>{loadConvs().then(()=>{renderSide();renderHead();}).catch(()=>{});},60000);
+})();
 </script>`;
 
 // --- Helpers ----------------------------------------------------------------
@@ -812,7 +1029,65 @@ export function createPortalServer({
 
   // --- archive tail + active SSE watchers (bound to session id for instant revoke) ---
   const watchers = new Set(); // { res, sessionId, sessionToken, ping }
-  let offset = fs.existsSync(ARCHIVE) ? fs.statSync(ARCHIVE).size : 0;
+  // The conversation index: built from the whole archive once, here, then fed every line the tail reads. It holds
+  // where each line sits in the file, so /history pages back by reading only the lines it returns.
+  const index = createConvIndex(me);
+  let offset = 0;
+
+  /** Read and index every complete line past `offset`. A last line with no newline yet is left for the next read
+   *  (a write in progress), not dropped. Returns the new messages, unredacted. */
+  function readNew() {
+    if (!fs.existsSync(ARCHIVE)) return [];
+    const size = fs.statSync(ARCHIVE).size;
+    if (size < offset) {
+      // the archive was replaced, not appended to: index it again from the top
+      offset = 0;
+      index.reset();
+    }
+    if (size === offset) return [];
+    const buf = Buffer.alloc(size - offset);
+    const fd = fs.openSync(ARCHIVE, "r");
+    try { fs.readSync(fd, buf, 0, buf.length, offset); } finally { fs.closeSync(fd); }
+    const out = [];
+    let start = 0;
+    for (;;) {
+      const nl = buf.indexOf(10, start);
+      if (nl === -1) break;
+      const off = offset + start;
+      const len = nl - start;
+      const line = buf.subarray(start, nl).toString("utf8");
+      start = nl + 1;
+      if (!line.trim()) continue;
+      let m;
+      try { m = JSON.parse(line); } catch { continue; }
+      index.add(m, off, len);
+      out.push(m);
+    }
+    offset += start;
+    return out;
+  }
+  readNew();
+
+  /** Read indexed lines back from the archive, redacted, skipping any that no longer match their id. */
+  function readEntries(entries) {
+    if (!entries.length || !fs.existsSync(ARCHIVE)) return [];
+    const secrets = collectReadableTokens(TOKENS_FILE, TOKEN);
+    const out = [];
+    const fd = fs.openSync(ARCHIVE, "r");
+    try {
+      for (const e of entries) {
+        const buf = Buffer.alloc(e.len);
+        fs.readSync(fd, buf, 0, e.len, e.off);
+        try {
+          const m = JSON.parse(buf.toString("utf8"));
+          if (Number(m.id) === e.id) out.push(redactDeep(m, secrets));
+        } catch {}
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return out;
+  }
 
   function dropSessionWatchers(sessionId) {
     for (const w of [...watchers]) {
@@ -833,34 +1108,20 @@ export function createPortalServer({
     }
   }
 
+  /** The last n messages of the whole record, for a new /events stream. The tail is read first, so what this
+   *  returns and what the watchers already have meet without a gap. */
   function backlog(n = 100) {
-    if (!fs.existsSync(ARCHIVE)) return [];
-    const lines = fs.readFileSync(ARCHIVE, "utf8").split("\n").filter(Boolean);
-    offset = fs.statSync(ARCHIVE).size;
-    const secrets = collectReadableTokens(TOKENS_FILE, TOKEN);
-    const out = [];
-    for (const line of lines.slice(-n)) {
-      try { out.push(redactDeep(JSON.parse(line), secrets)); } catch {}
-    }
-    return out;
+    pumpNew();
+    return readEntries(index.page("all", Infinity, n).entries);
   }
 
   function pumpNew() {
-    if (!fs.existsSync(ARCHIVE)) return;
-    const size = fs.statSync(ARCHIVE).size;
-    if (size < offset) offset = 0;
-    if (size === offset) return;
-    const fd = fs.openSync(ARCHIVE, "r");
-    const buf = Buffer.alloc(size - offset);
-    fs.readSync(fd, buf, 0, buf.length, offset);
-    fs.closeSync(fd);
-    offset = size;
+    const fresh = readNew();
+    if (!fresh.length) return;
     const t = now();
     const secrets = collectReadableTokens(TOKENS_FILE, TOKEN);
-    for (const line of buf.toString("utf8").split("\n")) {
-      if (!line.trim()) continue;
-      let m;
-      try { m = redactDeep(JSON.parse(line), secrets); } catch { continue; }
+    for (const raw of fresh) {
+      const m = redactDeep(raw, secrets);
       for (const w of [...watchers]) {
         if (!auth.verify(w.sessionToken, { now: t })) {
           dropSessionWatchers(w.sessionId);
@@ -946,7 +1207,14 @@ export function createPortalServer({
   };
 
   const isApiRoute = (p) =>
-    p === "/events" || p === "/state" || p === "/send" || p === "/channel" || p === "/ack" || p.startsWith("/api/");
+    p === "/events" ||
+    p === "/state" ||
+    p === "/send" ||
+    p === "/channel" ||
+    p === "/ack" ||
+    p === "/conversations" ||
+    p === "/history" ||
+    p.startsWith("/api/");
 
   async function onRequest(req, res) {
     let url;
@@ -1056,10 +1324,30 @@ export function createPortalServer({
     if (req.method === "GET" && route === "/state") {
       try {
         const r = await fetchImpl(`${hub}/roster`, { headers: hubHeaders });
-        return sendJson(res, 200, { me, ...(await r.json()) });
+        // statuses are seat-written text: redacted like everything else the portal serves
+        return sendJson(res, 200, redactDeep({ me, ...(await r.json()) }, collectReadableTokens(TOKENS_FILE, TOKEN)));
       } catch (e) {
         return sendJson(res, 502, { error: `hub unreachable: ${e.message}` });
       }
+    }
+
+    // The sidebar: every conversation in the archive, with counts, the last id and the ids unread is counted over.
+    if (req.method === "GET" && route === "/conversations") {
+      pumpNew();
+      const secrets = collectReadableTokens(TOKENS_FILE, TOKEN);
+      return sendJson(res, 200, redactDeep({ me, convs: index.list(), seats: index.seats() }, secrets));
+    }
+
+    // One conversation's messages, newest page first, paging back with before=ID. Oldest first within the page.
+    if (req.method === "GET" && route === "/history") {
+      pumpNew();
+      const key = url.searchParams.get("conv") || "all";
+      if (key.length > 1200) return sendJson(res, 400, { error: "conversation key too long" });
+      const b = Number(url.searchParams.get("before"));
+      const before = Number.isFinite(b) && b > 0 ? b : Infinity;
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 100));
+      const pg = index.page(key, before, limit);
+      return sendJson(res, 200, { conv: key, messages: readEntries(pg.entries), more: pg.more });
     }
 
     if (req.method === "POST" && route === "/send") {
