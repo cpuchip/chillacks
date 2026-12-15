@@ -857,6 +857,8 @@ async function route(req, res) {
         group = g.group;
         to = null;
       } else to = g.to;
+    } else if (to && !SEAT_NAME.test(to)) {
+      return json(400, { error: `not a seat name: ${JSON.stringify(to.slice(0, 80))}` });
     }
     const channel = to || group ? null : p.channel ? normChannel(p.channel) : null;
     const msg = {

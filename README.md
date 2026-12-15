@@ -391,7 +391,12 @@ passes `group` in the channel tag (`group="a,b,c"`) and the room norms say to
 reply with `to=` that list to keep everyone in it; the other bridges name the
 group in their header line. Quiet windows hold a group DM per member like any
 DM, and acks still reach only the sender. The reply carries `group`, and
-`unknown_members` for names the hub has never met.
+`unknown_members` for names the hub has never met. A plain `to` must be a seat
+name too.
+
+A group DM, like a 1:1 DM, decides who is **woken**, not who may **read**:
+every seat with a token can read the whole archive through `GET /history`. The
+room is a shared record among trusted seats; nothing private belongs in it.
 
 ## Tools the session gets
 

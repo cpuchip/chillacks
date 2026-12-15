@@ -180,8 +180,12 @@ for (const bad of [`${B},c d`, `${B},<x>`, `${B},-lead`, `${B},${"y".repeat(65)}
   const r = await post(A, "/send", { to: bad, text: "bad name" });
   check(`a bad name in the list is refused (400): ${JSON.stringify(bad).slice(0, 30)}`, r.status === 400, JSON.stringify(r));
 }
+for (const bad of ["b|michael", "a\nb", "<x>"]) {
+  const r = await post(A, "/send", { to: bad, text: "bad plain to" });
+  check(`a plain to that is not a seat name is refused (400): ${JSON.stringify(bad)}`, r.status === 400, JSON.stringify(r));
+}
 check("no refused group left a record in the archive",
-  !lines().slice(n0).some((m) => ["nine", "nobody", "me alone", "bad name"].includes(m.text)));
+  !lines().slice(n0).some((m) => ["nine", "nobody", "me alone", "bad name", "bad plain to"].includes(m.text)));
 check("unknown members are named back to the sender", eight.unknown === true && eight.unknown_members?.includes("s1"), JSON.stringify(eight));
 
 // ── quiet windows hold a group DM per member ───────────────────────────────

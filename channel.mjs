@@ -333,10 +333,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         ? " — NOTE: this session has no CHILLACKS_AGENT, so replies cannot reach it"
         : "";
       const dest = out.group ? `group(${out.group.join(",")})` : args.to || (args.channel ? `#${args.channel}` : "#all");
-      const pull =
-        args.to && out.delivered_to === 0 && PULL_SEATS.has(args.to)
-          ? ` — archived; ${args.to} is a bridged seat whose bridge is not running; it reads it on its next wake`
-          : "";
+      const pulled = out.group
+        ? out.group.filter((n) => PULL_SEATS.has(n))
+        : args.to && out.delivered_to === 0 && PULL_SEATS.has(args.to)
+          ? [args.to]
+          : [];
+      const pull = pulled.length
+        ? `. Archived: ${pulled.join(", ")} ${pulled.length > 1 ? "are bridged seats" : "is a bridged seat"}; if the bridge is not running, it reads it on its next wake`
+        : "";
       const unknown = out.unknown_members?.length
         ? ` WARNING: the hub has never seen ${out.unknown_members.map((u) => `"${u}"`).join(", ")} (archived, but nobody reads under ${out.unknown_members.length > 1 ? "those names" : "that name"}).` +
           (Object.values(out.suggest || {}).flat().length
