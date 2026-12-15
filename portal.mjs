@@ -789,7 +789,7 @@ export function createPortalServer({
     while (!stopped) {
       presenceAbort = new AbortController();
       try {
-        const res = await fetchImpl(`${hub}/stream?agent=${encodeURIComponent(me)}`, {
+        const res = await fetchImpl(`${hub}/stream?agent=${encodeURIComponent(me)}&box=${encodeURIComponent(os.hostname())}&client=portal`, {
           headers: hubHeaders,
           signal: presenceAbort.signal,
         });

@@ -9,8 +9,12 @@
 export const label = (s) => String(s ?? "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || "unnamed";
 export const num = (n) => (Number.isSafeInteger(Number(n)) ? String(Number(n)) : "0");
 export const scopeOf = (m) => (m.to ? (m.kind === "ack" ? "ack" : "DM") : m.channel ? `#${label(m.channel)}` : "room");
+/** A group DM reaches each member as a DM carrying `group`, the sorted list of every seat in it. The header names the
+ *  list, each name reduced like any other, so the seat can reply to all of them with to= that list. */
+export const groupOf = (m) =>
+  Array.isArray(m.group) && m.group.length ? `, group=${m.group.slice(0, 8).map(label).join(",")}` : "";
 export const head = (m) =>
-  `[chillacks ${scopeOf(m)}] from ${label(m.from)} (msg #${num(m.id)}${m.ref ? `, ref #${num(m.ref)}` : ""}):`;
+  `[chillacks ${scopeOf(m)}] from ${label(m.from)} (msg #${num(m.id)}${m.ref ? `, ref #${num(m.ref)}` : ""}${groupOf(m)}):`;
 
 /** For a session's own inbox: the listener's note, the header, then the peer's text to the end. */
 export function renderInbox(m, seat) {

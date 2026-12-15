@@ -382,6 +382,8 @@ async function inboundSafe(msg) {
 async function drainInbound() {
   for (const msg of [...retryInbound.values()].sort((a, b) => a.id - b.id)) await inboundSafe(msg);
 }
+/** A group DM names every seat in it, so the instance can reply to all of them with to= that list. */
+const groupNote = (m) => (Array.isArray(m.group) && m.group.length ? `, group=${m.group.join(",")}` : "");
 async function inbound(msg) {
   if (!msg || msg.from === SEAT || msg.kind === "ack" || msg.to !== SEAT) return;
   if (state.lastDm && msg.id <= state.lastDm && !retryInbound.has(msg.id)) return;
@@ -390,18 +392,22 @@ async function inbound(msg) {
     await tool("a2a_note", {
       recipient: COLLECTIVE,
       sender: `room:${msg.from}`,
-      body: `${INBOUND_PREFIX} from ${msg.from} (room msg #${msg.id}): ${msg.text}`,
+      body: `${INBOUND_PREFIX} from ${msg.from} (room msg #${msg.id}${groupNote(msg)}): ${msg.text}`,
     });
     state.seen[`${key}:noted`] = 1;
     saveState();
   }
-  await wake(key, "inbox", `[${SEAT} inbox] from ${msg.from} (#${msg.id}): ${String(msg.text).slice(0, 200)}`, null);
+  await wake(key, "inbox", `[${SEAT} inbox] from ${msg.from} (#${msg.id}${groupNote(msg)}): ${String(msg.text).slice(0, 200)}`, null);
 }
 async function catchUp() {
   const res = await fetch(`${HUB}/history?limit=200`, { headers: hubHeaders });
   if (!res.ok) return;
   const j = await res.json().catch(() => ({}));
-  const mine = (j.messages || []).filter((m) => m.to === SEAT && m.from !== SEAT);
+  // A group DM is archived once with to null and the members in group; replayed here as this seat's own copy,
+  // the same shape the stream delivers.
+  const mine = (j.messages || [])
+    .map((m) => (m.to == null && Array.isArray(m.group) && m.group.includes(SEAT) ? { ...m, to: SEAT } : m))
+    .filter((m) => m.to === SEAT && m.from !== SEAT);
   if (!state.lastDm) {
     // First start: history before now is not input to this bridge.
     state.lastDm = mine.reduce((a, m) => Math.max(a, m.id), 0);
@@ -411,7 +417,7 @@ async function catchUp() {
   for (const m of mine.sort((a, b) => a.id - b.id)) if (m.id > state.lastDm) await inboundSafe(m);
 }
 async function listen() {
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}`, { headers: hubHeaders });
+  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=stewards`, { headers: hubHeaders });
   if (!res.ok) throw new Error(`stream ${res.status}`);
   log(`${SEAT} holds its stream; waking ${WAKE_TO}`);
   await catchUp();

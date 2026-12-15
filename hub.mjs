@@ -226,6 +226,31 @@ loadBudgets();
 // its session, so anything else (a line break, a bracket) is dropped here as well as in the listeners.
 const normChannel = (s) => String(s || "").toLowerCase().replace(/^#/, "").replace(/[^a-z0-9_.-]/g, "").slice(0, 64);
 
+// A seat name, as the portal and the seat transcripts already check it: a letter or digit, then letters, digits,
+// dot, underscore or hyphen, 64 at most. A group DM is refused when any name in it breaks this.
+const SEAT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// A group DM holds at most this many seats, the sender included.
+const GROUP_MAX = 8;
+
+/** Parse a `to` that names several seats ("a,b,c"). Returns { group } with the sorted, de-duplicated names (the
+ *  sender always among them), { to } when it comes down to one other seat (a plain DM), or { error }. */
+function parseGroup(to, from) {
+  const names = String(to).split(",").map((s) => s.trim()).filter(Boolean);
+  if (!names.length) return { error: "a group DM needs at least one seat name in to" };
+  const bad = names.find((n) => !SEAT_NAME.test(n));
+  if (bad !== undefined) return { error: `not a seat name: ${JSON.stringify(bad.slice(0, 80))}` };
+  const set = new Set([...names, String(from)]);
+  if (set.size > GROUP_MAX) return { error: `a group DM holds at most ${GROUP_MAX} seats, you included; this one has ${set.size}` };
+  const others = [...set].filter((n) => n !== String(from));
+  if (!others.length) return { error: "a group DM needs at least one seat besides you" };
+  if (others.length === 1) return { to: others[0] };
+  return { group: [...set].sort() };
+}
+
+/** Where a stream says it runs: a hostname and a client name, read from its /stream query. Reduced to the
+ *  characters a name may hold, so neither can break a line on the roster or in the portal. */
+const streamTag = (s) => String(s || "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || null;
+
 /** @name tokens that match a KNOWN agent (roster or token file). A mention
  *  reaches across channel boundaries; an unknown @word is just prose. */
 function mentionsIn(text) {
@@ -295,7 +320,7 @@ function loadArchive() {
       if (m.id > seq) seq = m.id;
       if (LEDGER_KINDS.has(m.kind)) apply(ledger, m); // replay; a refusal changes nothing
       else history.push(m);
-      if (m.to && m.id && Date.parse(m.ts) >= Date.now() - HELD_MAX_S * 1000) recentDMs.set(m.id, m);
+      if ((m.to || Array.isArray(m.group)) && m.id && Date.parse(m.ts) >= Date.now() - HELD_MAX_S * 1000) recentDMs.set(m.id, m);
     } catch {
       bad++; // a torn final write survives as one skipped line, not a dead hub
     }
@@ -350,6 +375,8 @@ function recoverHeld() {
       .filter((id) => !done.get(name)?.has(id))
       .map((id) => recentDMs.get(id))
       .filter(Boolean)
+      // a group DM is archived once with to null; each member is held its own copy
+      .map((m) => (Array.isArray(m.group) ? { ...m, to: name } : m))
       .sort((a, b) => a.id - b.id);
     if (!msgs.length) continue;
     held.set(name, { msgs, timer: null, pending: true });
@@ -508,7 +535,10 @@ function browserish(req) {
 
 function deliver(msg, { echo = false } = {}) {
   let targets;
-  if (msg.to) {
+  const group = Array.isArray(msg.group) ? msg.group : null;
+  if (group) {
+    targets = new Set(group); // group DM: each member, as a DM of its own
+  } else if (msg.to) {
     targets = new Set([msg.to]); // direct message
   } else if (msg.channel) {
     targets = new Set(channels.get(msg.channel) || []);
@@ -521,12 +551,15 @@ function deliver(msg, { echo = false } = {}) {
     if (name === msg.from && !echo) continue; // normally don't echo to sender
     const set = members.get(name);
     if (!set?.size) continue; // the room archives but does not queue — absent means missed
-    if (msg.to && quiet.has(name) && !echo) {
-      hold(name, msg); // counted: it will be delivered when the window closes
+    // A group DM reaches each member as an ordinary DM addressed to it, with the group beside it: a listener that
+    // knows nothing of groups reads a DM from the sender, and its reply goes 1:1, which still works.
+    const out = group ? { ...msg, to: name } : msg;
+    if (out.to && quiet.has(name) && !echo) {
+      hold(name, out); // counted: it will be delivered when the window closes
       n++;
       continue;
     }
-    for (const m of set) m.write(msg); // every stream the name holds, one recipient
+    for (const m of set) m.write(out); // every stream the name holds, one recipient
     logWake(name, [msg.id]);
     n++;
   }
@@ -583,7 +616,10 @@ function flush(name) {
           text:
             `${h.msgs.length} messages held by your quiet window:\n` +
             h.msgs
-              .map((m) => `#${m.id} ${m.from}${m.kind === "ack" ? ` [ack #${m.ref}]` : ""}: ${m.text}`)
+              .map(
+                (m) =>
+                  `#${m.id} ${m.from}${m.kind === "ack" ? ` [ack #${m.ref}]` : ""}${Array.isArray(m.group) ? ` [group=${m.group.join(",")}]` : ""}: ${m.text}`,
+              )
               .join("\n"),
           ts: new Date().toISOString(),
         };
@@ -757,6 +793,9 @@ async function route(req, res) {
       joined: Date.now(),
       authed: Boolean(who),
       kind: "sse",
+      // where the seat runs, as its listener says: the box's hostname and the client (claude, agy, codex, ...)
+      box: streamTag(url.searchParams.get("box")),
+      client: streamTag(url.searchParams.get("client")),
     };
     addStream(name, m);
 
@@ -807,16 +846,29 @@ async function route(req, res) {
       return json(200, { ok: true, id: msg.id, delivered_to: 0, status: true });
     }
 
-    const channel = p.to ? null : p.channel ? normChannel(p.channel) : null;
+    // A group DM: `to` names several seats, comma-separated. It is archived ONCE (to null, group set) and each
+    // member is delivered its own copy (deliver()). A list that comes down to one other seat is a plain DM.
+    let to = p.to ? String(p.to) : null;
+    let group = null;
+    if (to && to.includes(",")) {
+      const g = parseGroup(to, from);
+      if (g.error) return json(400, { error: g.error });
+      if (g.group) {
+        group = g.group;
+        to = null;
+      } else to = g.to;
+    }
+    const channel = to || group ? null : p.channel ? normChannel(p.channel) : null;
     const msg = {
       id: ++seq,
       from: String(from),
-      to: p.to ? String(p.to) : null,
+      to,
+      ...(group ? { group } : {}),
       channel: channel && channel !== "all" ? channel : null,
       text: String(p.text),
       ts: new Date().toISOString(),
     };
-    if (!msg.to) {
+    if (!msg.to && !group) {
       const men = mentionsIn(msg.text);
       if (men.length) msg.mentions = men;
     }
@@ -832,16 +884,24 @@ async function route(req, res) {
     // sender must not read its "0 recipients" as "archived, they catch up":
     // six corrections once went to a shortened seat name that way (2026-09-18).
     const unknown = Boolean(msg.to) && n === 0 && !isKnown(msg.to);
+    // In a group, each member the hub has never met is named, so the sender can fix a typo for that one seat.
+    const unknownMembers = group ? group.filter((g) => g !== msg.from && !isKnown(g)) : [];
     console.error(
-      `[chillacks] ${msg.from} -> ${msg.to || (msg.channel ? "#" + msg.channel : "#all")} [${n}]${unknown ? " UNKNOWN SEAT" : ""}: ${msg.text.slice(0, 80)}`,
+      `[chillacks] ${msg.from} -> ${group ? `group(${group.join(",")})` : msg.to || (msg.channel ? "#" + msg.channel : "#all")} [${n}]${unknown || unknownMembers.length ? " UNKNOWN SEAT" : ""}: ${msg.text.slice(0, 80)}`,
     );
     const heldFor = msg.to && n && quiet.has(msg.to) && p.echo !== true ? quiet.get(msg.to) : 0;
+    const heldBy = group && p.echo !== true ? group.filter((g) => g !== msg.from && quiet.has(g) && members.get(g)?.size) : [];
     return json(200, {
       ok: true,
       id: msg.id,
       delivered_to: n,
+      ...(group ? { group } : {}),
       ...(heldFor ? { held_s: heldFor } : {}),
+      ...(heldBy.length ? { held_by: Object.fromEntries(heldBy.map((g) => [g, quiet.get(g)])) } : {}),
       ...(unknown ? { unknown: true, suggest: nearestNames(msg.to) } : {}),
+      ...(unknownMembers.length
+        ? { unknown: true, unknown_members: unknownMembers, suggest: Object.fromEntries(unknownMembers.map((u) => [u, nearestNames(u)])) }
+        : {}),
     });
   }
 
@@ -1008,6 +1068,14 @@ async function route(req, res) {
     return json(200, {
       members: [...members.keys()],
       count: members.size,
+      // where each present seat runs, from its newest stream: { box, client, since }. A seat whose listener sends
+      // neither has both null.
+      seats: Object.fromEntries(
+        [...members].map(([n, set]) => {
+          const s = [...set].reduce((a, b) => (b.joined >= a.joined ? b : a));
+          return [n, { box: s.box ?? null, client: s.client ?? null, since: new Date(s.joined).toISOString() }];
+        }),
+      ),
       messages: history.length,
       channels: Object.fromEntries([...channels].map(([c, s]) => [c, [...s]])),
       claims: Object.fromEntries(
@@ -1033,7 +1101,7 @@ async function route(req, res) {
       const c = normChannel(chq);
       msgs =
         c === "all"
-          ? history.filter((m) => !m.channel && !m.to)
+          ? history.filter((m) => !m.channel && !m.to && !m.group) // a group DM has to null and is not #all
           : history.filter((m) => m.channel === c);
     }
     return json(200, { messages: msgs.slice(-n) });
@@ -1120,6 +1188,8 @@ function upgradeRoute(req, socket, head) {
     joined: Date.now(),
     authed: AUTH ? true : false,
     kind: "ws",
+    box: streamTag(url.searchParams.get("box")),
+    client: streamTag(url.searchParams.get("client")),
   };
   addStream(name, m);
   socket.setKeepAlive(true, 30_000);

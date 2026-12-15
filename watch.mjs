@@ -203,7 +203,7 @@ if (DELIVER === "inbox" && process.platform !== "win32") {
 // --- the stream, retrying forever, same shape as channel.mjs --------------------
 async function listen() {
   // redirect "error": a hub that answers with a redirect must not get this seat's token carried to another address
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}`, { headers, redirect: "error" });
+  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=${encodeURIComponent(process.env.CHILLACKS_CLIENT || "claude")}`, { headers, redirect: "error" });
   if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`stream ${res.status}`), { auth: true });
   if (!res.ok) throw new Error(`stream ${res.status}`);
   refused = 0;

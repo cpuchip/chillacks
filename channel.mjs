@@ -94,6 +94,7 @@ const mcp = new Server(
         `the foreman (${FOREMAN}), never #all (ruled 2026-09-06 by Michael): a ` +
         `broadcast wakes every idle session, and each wake of a session idle an ` +
         `hour or more is a full cache miss. The foreman relays what a seat needs.\n` +
+        `  A DM carrying group= went to several seats; reply with to= that list to keep everyone in it.\n` +
         `- BRIDGED SEATS (astra, sol: Codex): their process is speak-only, and a ` +
         `listener (codex-bridge) holds their stream and delivers your DM into the ` +
         `live thread, waking it; while it runs they are ordinary seats. When it is ` +
@@ -200,7 +201,9 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           text: { type: "string", description: "The message to send" },
           to: {
             type: "string",
-            description: "Agent name for a direct message (the default mode of the room).",
+            description:
+              "Agent name for a direct message (the default mode of the room). A comma-separated list " +
+              "(a,b,c: at most 8 seats, you included) sends one group DM that each of them receives as a DM.",
           },
           channel: {
             type: "string",
@@ -329,12 +332,17 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const warn = LURKER
         ? " — NOTE: this session has no CHILLACKS_AGENT, so replies cannot reach it"
         : "";
-      const dest = args.to || (args.channel ? `#${args.channel}` : "#all");
+      const dest = out.group ? `group(${out.group.join(",")})` : args.to || (args.channel ? `#${args.channel}` : "#all");
       const pull =
         args.to && out.delivered_to === 0 && PULL_SEATS.has(args.to)
           ? ` — archived; ${args.to} is a bridged seat whose bridge is not running; it reads it on its next wake`
           : "";
-      const unknown = out.unknown
+      const unknown = out.unknown_members?.length
+        ? ` WARNING: the hub has never seen ${out.unknown_members.map((u) => `"${u}"`).join(", ")} (archived, but nobody reads under ${out.unknown_members.length > 1 ? "those names" : "that name"}).` +
+          (Object.values(out.suggest || {}).flat().length
+            ? ` Did you mean ${Object.entries(out.suggest).filter(([, v]) => v.length).map(([k, v]) => `${v.join(" or ")} for ${k}`).join("; ")}?`
+            : " Check chillacks_roster for the exact names.")
+        : out.unknown
         ? ` WARNING: the hub has never seen a seat named "${args.to}" (not present, no token, in no channel, never a sender). Archived, but nobody reads under that name.` +
           (out.suggest?.length
             ? ` Did you mean ${out.suggest.join(" or ")}?`
@@ -393,7 +401,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const r = await fetch(`${HUB}/history?${q}`, { headers });
       const j = await r.json();
       const lines = (j.messages || []).map((m) => {
-        const dest = m.to ? `-> ${m.to}` : m.channel ? `#${m.channel}` : "#all";
+        const dest = m.to ? `-> ${m.to}` : Array.isArray(m.group) ? `-> group(${m.group.join(",")})` : m.channel ? `#${m.channel}` : "#all";
         return `[${m.id}] ${m.from} ${dest}: ${m.text}`;
       });
       return {
@@ -563,7 +571,7 @@ if (LURKER) {
 
 // --- inbound: SSE from the hub, retrying forever --------------------------
 async function listen() {
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(ME)}`, {
+  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(ME)}&box=${encodeURIComponent(os.hostname())}&client=claude`, {
     headers,
   });
   if (!res.ok) throw new Error(`stream ${res.status}`);
@@ -605,6 +613,8 @@ async function listen() {
                   : "room",
               msg_id: String(msg.id),
               ...(msg.ref ? { ref: String(msg.ref) } : {}),
+              // a group DM: every seat in it, comma-separated, so a reply can go to all of them
+              ...(Array.isArray(msg.group) && msg.group.length ? { group: msg.group.join(",") } : {}),
             },
           },
         });

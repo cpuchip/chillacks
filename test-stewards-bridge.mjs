@@ -143,6 +143,12 @@ async function peerSays(text) {
   return (await r.json()).id;
 }
 
+// A group DM: archived once with to null and the members in group; the stream gives each member its own copy.
+async function peerSaysToGroup(text) {
+  const r = await fetch(`${HUB}/send`, { method: "POST", headers: { "x-chillacks-token": TOK[PEER], "content-type": "application/json" }, body: JSON.stringify({ to: `${SUB},${DRIVER}`, text }) });
+  return (await r.json()).id;
+}
+
 // --- the bridge, as a child ---------------------------------------------------------
 const STATE = path.join(DIR, "bridge-state.json");
 const runs = []; // every bridge process, for the failure dump
@@ -274,6 +280,24 @@ try {
   putItem({ id: "item-stuck", status: "completed" });
   await settle(1500);
   check("finishing the stuck item sends no further stall", dmsMatching(/stalled: stuck-one/).length === 1);
+
+  // T8: a group DM that names this seat wakes the driver like a DM, and the wake names the group.
+  await peerSaysToGroup("group question: chapter 5");
+  await until(() => dmsMatching(/chapter 5/).length > 0, 6000);
+  check("a live group DM to the seat wakes the driver once, naming the group",
+    dmsMatching(/chapter 5/).length === 1 && /group=/.test(dmsMatching(/chapter 5/)[0]?.text || ""),
+    dmsMatching(/chapter 5/).map((m) => m.text).join(" | "));
+
+  // T9: a group DM sent while the bridge was down is replayed from /history, where it has to null.
+  await until(() => (bridge.log.match(/wake inbox dm:/g) || []).length >= 1, 4000);
+  await settle(500);
+  bridge.kill();
+  await bridge.exited;
+  await peerSaysToGroup("group while you were down: chapter 6");
+  bridge = runBridge();
+  await until(() => dmsMatching(/chapter 6/).length > 0, 8000);
+  check("a group DM sent while the bridge was down is replayed at reconnect", dmsMatching(/chapter 6/).length === 1,
+    `${dmsMatching(/chapter 6/).length} DM(s)`);
 
   // T6: the ruling wall. The bridge only ever called reads and notes.
   const allowed = new Set(["work_item_list", "work_item_show", "a2a_note", "a2a_note_clear", "substrate_tool:a2a_inbox"]);

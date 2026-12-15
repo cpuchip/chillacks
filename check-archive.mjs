@@ -52,6 +52,9 @@ lines.forEach((line, i) => {
   if (typeof m.from !== "string" || !m.from) problems.push(`line ${i + 1}: missing from`);
   if (typeof m.text !== "string") problems.push(`line ${i + 1}: missing text`);
   if (m.to !== null && typeof m.to !== "string") problems.push(`line ${i + 1}: bad to`);
+  // a group DM: archived once, to null, the members a list of names
+  if (m.group !== undefined && !(Array.isArray(m.group) && m.group.length >= 2 && m.group.every((g) => typeof g === "string" && g) && m.to === null))
+    problems.push(`line ${i + 1}: bad group`);
   if (typeof m.ts !== "string" || Number.isNaN(Date.parse(m.ts)))
     problems.push(`line ${i + 1}: bad timestamp`);
   msgs.push({ ...m, line: i + 1 });

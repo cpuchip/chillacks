@@ -33,6 +33,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
+import { groupOf } from "./frame.mjs";
 
 const SEAT = process.env.CHILLACKS_AGENT || "";
 if (!SEAT) {
@@ -198,15 +199,16 @@ function render(msg) {
   const num = (n) => (Number.isSafeInteger(Number(n)) ? String(Number(n)) : "0");
   const scope = msg.to ? (msg.kind === "ack" ? "ack" : "DM") : msg.channel ? `#${label(msg.channel)}` : "room";
   return (
-    `[chillacks ${scope}] from ${label(msg.from)} (msg #${num(msg.id)}${msg.ref ? `, ref #${num(msg.ref)}` : ""}): ${msg.text}\n\n` +
+    `[chillacks ${scope}] from ${label(msg.from)} (msg #${num(msg.id)}${msg.ref ? `, ref #${num(msg.ref)}` : ""}${groupOf(msg)}): ${msg.text}\n\n` +
     `(Delivered by the codex-bridge. You are the chillacks seat "${SEAT}". Read it, do what it asks within your brief and the seat protocol, ` +
-    `and reply with chillacks_send to the sender; silence is acknowledgement between seats unless a reply is asked for.)`
+    `and reply with chillacks_send to the sender; silence is acknowledgement between seats unless a reply is asked for.` +
+    `${msg.group?.length ? " A DM carrying group= went to several seats; reply with to= that list to keep everyone in it." : ""})`
   );
 }
 
 // --- the stream, retrying forever, same shape as channel.mjs -----------------
 async function listen(thread) {
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}`, { headers });
+  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=codex`, { headers });
   if (!res.ok) throw new Error(`stream ${res.status}`);
   console.error(`[codex-bridge] ${SEAT} joined the room as its listener; forwarding to thread ${thread}`);
   const reader = res.body.getReader();
