@@ -420,7 +420,11 @@ function claimText(r) {
 // client's claimed `from` is ignored entirely.
 const TOKENS_FILE = process.env.CHILLACKS_TOKENS || path.join(ARCHIVE_DIR, "tokens.json");
 const DEVICES_FILE = process.env.CHILLACKS_DEVICES || path.join(ARCHIVE_DIR, "devices.json");
-const PAIRING_STATE_FILE = process.env.CHILLACKS_PAIRING_STATE || "";
+const RAW_PAIRING_STATE = process.env.CHILLACKS_PAIRING_STATE;
+const PAIRING_STATE_FILE =
+  RAW_PAIRING_STATE === "memory" || RAW_PAIRING_STATE === "off"
+    ? ""
+    : RAW_PAIRING_STATE || path.join(ARCHIVE_DIR, "pairing-state.json");
 const LEGACY_TOKENS_ENABLED = process.env.CHILLACKS_LEGACY_TOKENS !== "0";
 const PROJECTION_MAX_AGE_MS = Number(process.env.CHILLACKS_PROJECTION_MAX_AGE_MS || 300_000);
 const SEAT_SESSION_TTL_MS = Number(process.env.CHILLACKS_SEAT_SESSION_TTL_MS || 900_000);
@@ -554,6 +558,8 @@ if (PAIRING_ENABLED) {
         `[chillacks] devices.json loaded (v${initProj.version}, ${initProj.count} device(s), app=chillacks)`,
       );
     } else {
+      // Fail closed at startup rather than serving a cached projection from pairing-state.json.
+      pairingStore.projection = null;
       console.error(
         `[chillacks] ! devices.json not ready at startup (${initProj.code}: ${initProj.message}) — failing closed until a valid signed projection arrives`,
       );
@@ -946,15 +952,27 @@ async function route(req, res) {
       });
       res.end(JSON.stringify(obj));
     };
+    const rejectIfProjectionReadOnly = (verb) => {
+      if (PAIRING_PROJECTION_MODE) {
+        throw new ProtocolError(
+          409,
+          "projection_read_only",
+          `Devices are managed by the house roster; ${verb} in house.roster so signed projections stay authoritative.`,
+        );
+      }
+    };
     try {
       const p = url.pathname;
       if (req.method === "POST" && p === "/v1/pair/init") {
+        rejectIfProjectionReadOnly("enroll");
         return sendPairingJson(201, pairingEngine.initPairing(await parseJson(), { clientKey }));
       }
       if (req.method === "POST" && p === "/v1/pair/reveal") {
+        rejectIfProjectionReadOnly("enroll");
         return sendPairingJson(200, pairingEngine.revealPairing(await parseJson()));
       }
       if (req.method === "POST" && p === "/v1/pair/vouch") {
+        rejectIfProjectionReadOnly("vouch");
         const body = await parseJson();
         const voucherToken = extractAuthHeader(req, "Voucher");
         return sendPairingJson(200, pairingEngine.vouchPairing(body, { voucherToken, clientKey }));
@@ -971,6 +989,7 @@ async function route(req, res) {
       }
       const rotChMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/rotate\/challenge$/.exec(p);
       if (req.method === "POST" && rotChMatch) {
+        rejectIfProjectionReadOnly("rotate");
         return sendPairingJson(
           200,
           pairingEngine.createRotationChallenge({ device_id: rotChMatch[1] }, { clientKey }),
@@ -978,6 +997,7 @@ async function route(req, res) {
       }
       const rotMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/rotate$/.exec(p);
       if (req.method === "POST" && rotMatch) {
+        rejectIfProjectionReadOnly("rotate");
         const out = pairingEngine.rotateSeatKey({ ...(await parseJson()), device_id: rotMatch[1] });
         dropDeviceStreams(rotMatch[1]);
         return sendPairingJson(200, out);
@@ -1004,25 +1024,30 @@ async function route(req, res) {
         return sendPairingJson(200, { attempts: pairingEngine.listRecentAttempts(actor) });
       }
       if (req.method === "POST" && p === "/v1/pair/approve") {
+        rejectIfProjectionReadOnly("approve");
         const actor = pairingEngine.authenticateSession(bearer);
         return sendPairingJson(200, pairingEngine.approvePairing(await parseJson(), actor));
       }
       if (req.method === "POST" && p === "/v1/pair/deny") {
+        rejectIfProjectionReadOnly("deny");
         const actor = pairingEngine.authenticateSession(bearer);
         return sendPairingJson(200, pairingEngine.denyPairing(await parseJson(), actor));
       }
       if (req.method === "POST" && p === "/v1/pair/pending/clear") {
+        rejectIfProjectionReadOnly("clear pending requests");
         const actor = pairingEngine.authenticateSession(bearer);
         const body = await parseJson();
         return sendPairingJson(200, pairingEngine.clearPendingRequests(actor, { app: body?.app || "chillacks" }));
       }
       if (req.method === "POST" && p === "/v1/pair/attempts/reset") {
+        rejectIfProjectionReadOnly("reset attempts");
         const actor = pairingEngine.authenticateSession(bearer);
         const body = await parseJson();
         return sendPairingJson(200, pairingEngine.resetAbortedLimit(actor, { app: body?.app || "chillacks" }));
       }
       const revokeMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/revoke$/.exec(p);
       if (req.method === "POST" && revokeMatch) {
+        rejectIfProjectionReadOnly("revoke");
         const actor = pairingEngine.authenticateSession(bearer);
         const body = await parseJson();
         const out = pairingEngine.revokeDevice(revokeMatch[1], actor, { scope: body?.scope ?? "app" });

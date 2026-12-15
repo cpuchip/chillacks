@@ -1011,6 +1011,12 @@ export function createPortalServer({
   const TOKEN = hubAuth.legacyToken || "";
   const auth = openAuthStore(AUTH_FILE);
 
+  const PAIRING_STATE_FILE =
+    pairingStateFile === "memory" || pairingStateFile === "off"
+      ? ""
+      : pairingStateFile || process.env.CHILLACKS_PAIRING_STATE || path.join(dir, "portal-pairing-state.json");
+  const PORTAL_REQUIRED_SCOPE = "portal:access";
+
   const resolvedRosterKey = resolveRosterPublicKey({
     key: rosterPubkey,
     keyFile: rosterPubkeyFile,
@@ -1025,7 +1031,7 @@ export function createPortalServer({
   let devicesWatcher = null;
   if (pairingActive) {
     pairingStore = new PairingStore({
-      persistPath: pairingStateFile || null,
+      persistPath: PAIRING_STATE_FILE || null,
     });
     pairingEngine = new PairingEngine({
       store: pairingStore,
@@ -1045,6 +1051,8 @@ export function createPortalServer({
       if (initProj.ok) {
         log(`[portal] devices.json loaded (v${initProj.version}, ${initProj.count} device(s))`);
       } else {
+        // Fail closed at startup rather than serving an old cached projection from state file.
+        pairingStore.projection = null;
         log(`[portal] devices.json not ready (${initProj.code}: ${initProj.message}); failing closed`);
       }
     }
@@ -1182,8 +1190,12 @@ export function createPortalServer({
     if (w.authKind === "pairing") {
       if (!pairingEngine) return false;
       try {
-        pairingEngine.authenticateSession(w.sessionToken);
-        return true;
+        const actor = pairingEngine.authenticateSession(w.sessionToken);
+        return (
+          actor.device_kind === "human" &&
+          Array.isArray(actor.scopes) &&
+          actor.scopes.includes(PORTAL_REQUIRED_SCOPE)
+        );
       } catch {
         return false;
       }
@@ -1338,11 +1350,25 @@ export function createPortalServer({
     return raw.startsWith("Bearer ") ? raw.slice(7).trim() : "";
   }
 
+  function assertPortalHumanActor(actor) {
+    if (!actor || actor.device_kind !== "human") {
+      throw new ProtocolError(403, "human_device_required", "Only paired human devices may access the portal");
+    }
+    if (!Array.isArray(actor.scopes) || !actor.scopes.includes(PORTAL_REQUIRED_SCOPE)) {
+      throw new ProtocolError(
+        403,
+        "portal_scope_required",
+        `Device lacks required "${PORTAL_REQUIRED_SCOPE}" scope for portal access`,
+      );
+    }
+    return actor;
+  }
+
   function verifyPortalAuth(req, t) {
     const bearer = extractBearer(req);
     if (pairingActive && bearer) {
       try {
-        const actor = pairingEngine.authenticateSession(bearer);
+        const actor = assertPortalHumanActor(pairingEngine.authenticateSession(bearer));
         return {
           kind: "pairing",
           via: "bearer",
@@ -1353,7 +1379,7 @@ export function createPortalServer({
           actor,
         };
       } catch (err) {
-        if (err instanceof ProtocolError && err.status === 503) throw err;
+        if (err instanceof ProtocolError && (err.status === 503 || err.status === 403)) throw err;
         return null;
       }
     }
@@ -1362,7 +1388,7 @@ export function createPortalServer({
     if (pairingActive && rawCookie.startsWith("dev_")) {
       const tokenVal = rawCookie.slice(4);
       try {
-        const actor = pairingEngine.authenticateSession(tokenVal);
+        const actor = assertPortalHumanActor(pairingEngine.authenticateSession(tokenVal));
         return {
           kind: "pairing",
           via: "cookie",
@@ -1373,7 +1399,7 @@ export function createPortalServer({
           actor,
         };
       } catch (err) {
-        if (err instanceof ProtocolError && err.status === 503) throw err;
+        if (err instanceof ProtocolError && (err.status === 503 || err.status === 403)) throw err;
         return null;
       }
     }
@@ -1428,11 +1454,22 @@ export function createPortalServer({
           throw new ProtocolError(400, "invalid_json", "Body is not valid JSON");
         }
       };
+      const rejectIfProjectionReadOnly = () => {
+        if (projectionMode) {
+          throw new ProtocolError(
+            409,
+            "projection_read_only",
+            "Devices are managed by the house roster; pair, approve, and revoke in house.roster so signed projections stay authoritative.",
+          );
+        }
+      };
       try {
         if (req.method === "POST" && route === "/v1/pair/init") {
+          rejectIfProjectionReadOnly();
           return sendJson(res, 201, pairingEngine.initPairing(await parsePairingJson(), { clientKey }));
         }
         if (req.method === "POST" && route === "/v1/pair/reveal") {
+          rejectIfProjectionReadOnly();
           return sendJson(res, 200, pairingEngine.revealPairing(await parsePairingJson()));
         }
         const statusMatch = /^\/v1\/pair\/status\/([A-Za-z0-9_-]+)$/.exec(route);
@@ -1445,7 +1482,13 @@ export function createPortalServer({
         if (req.method === "POST" && route === "/v1/auth/verify") {
           const out = pairingEngine.verifyAuthChallenge(await parsePairingJson());
           const extra = {};
-          if (out.device_kind === "human" && out.session_token && Number.isFinite(out.expires_at)) {
+          if (
+            out.device_kind === "human" &&
+            Array.isArray(out.scopes) &&
+            out.scopes.includes(PORTAL_REQUIRED_SCOPE) &&
+            out.session_token &&
+            Number.isFinite(out.expires_at)
+          ) {
             const maxAge = Math.max(0, Math.floor((out.expires_at - t) / 1000));
             extra["set-cookie"] = sessionCookieHeader(`dev_${out.session_token}`, { maxAge, secure });
           }
@@ -1566,21 +1609,44 @@ export function createPortalServer({
           return sendJson(res, 200, { attempts: pairingEngine.listRecentAttempts(session.actor) });
         }
         if (req.method === "POST" && route === "/v1/pair/approve") {
+          if (projectionMode) {
+            throw new ProtocolError(
+              409,
+              "projection_read_only",
+              "Devices are managed by the house roster; approve pairing requests in house.roster so signed projections stay authoritative.",
+            );
+          }
           return sendJson(res, 200, pairingEngine.approvePairing(await parseBodyJson(), session.actor));
         }
         if (req.method === "POST" && route === "/v1/pair/deny") {
+          if (projectionMode) {
+            throw new ProtocolError(409, "projection_read_only", "Deny pairing requests in house.roster.");
+          }
           return sendJson(res, 200, pairingEngine.denyPairing(await parseBodyJson(), session.actor));
         }
         if (req.method === "POST" && route === "/v1/pair/pending/clear") {
+          if (projectionMode) {
+            throw new ProtocolError(409, "projection_read_only", "Clear pending requests in house.roster.");
+          }
           const body = await parseBodyJson();
           return sendJson(res, 200, pairingEngine.clearPendingRequests(session.actor, { app: body?.app || "chillacks" }));
         }
         if (req.method === "POST" && route === "/v1/pair/attempts/reset") {
+          if (projectionMode) {
+            throw new ProtocolError(409, "projection_read_only", "Reset attempts in house.roster.");
+          }
           const body = await parseBodyJson();
           return sendJson(res, 200, pairingEngine.resetAbortedLimit(session.actor, { app: body?.app || "chillacks" }));
         }
         const devRevokeMatch = /^\/v1\/devices\/([A-Za-z0-9_-]+)\/revoke$/.exec(route);
         if (req.method === "POST" && devRevokeMatch) {
+          if (projectionMode) {
+            throw new ProtocolError(
+              409,
+              "projection_read_only",
+              "Devices are managed by the house roster; revoke in house.roster so the signed projection updates every app.",
+            );
+          }
           const body = await parseBodyJson();
           const out = pairingEngine.revokeDevice(devRevokeMatch[1], session.actor, { scope: body?.scope ?? "app" });
           dropDeviceWatchers(devRevokeMatch[1]);

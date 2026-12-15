@@ -602,3 +602,59 @@ source, recipients and poll interval all come from the environment (see its head
 Known limit: `work_item_list` is read with `limit: 100` and no paging.
 `test-stewards-bridge.mjs` runs it against a real hub on a free port and an in-process
 fake MCP that refuses a note on cue, with fault points between the DM and its rows.
+
+## Device pairing and cutover runbook
+
+Both `hub.mjs` and `portal.mjs` support House Device Pairing v1 using the shared
+zero-dependency library under `pairing/` (`crypto.mjs`, `store.mjs`, `protocol.mjs`,
+`projection.mjs`, and `seat-auth.mjs`):
+
+- **Signed projections (`CHILLACKS_DEVICES` + `CHILLACKS_ROSTER_PUBKEY` / `_FILE`):**
+  When a roster public key is configured, `hub.mjs` and `portal.mjs` run in read-only
+  projection mode. Every enrollment, approval, rotation, and revocation happens in the
+  authoritative house roster and arrives as a newly signed `devices.json` envelope; local
+  mutating `/v1/pair/*` and `/v1/devices/:id/*` writes return `409 projection_read_only`
+  so a subsequent projection can never silently wipe a local approval or undo a local
+  revoke. Anti-rollback versions and retired keys persist across restarts by default in
+  `<archive>/pairing-state.json` (hub) and `<archive>/portal-pairing-state.json` (portal),
+  overrideable with `CHILLACKS_PAIRING_STATE`.
+- **Portal scope separation:** `portal.mjs` accepts paired devices only when
+  `device_kind === "human"` and scopes include `"portal:access"` (on both Bearer tokens
+  and `HttpOnly` `dev_` cookies). Seat keys can never sign into the portal or act as the
+  owner.
+- **Shared seat client (`pairing/seat-auth.mjs`):** All chillacks listeners read the
+  seat's key file (`CHILLACKS_KEY_FILE` or `~/.stewards/keys/<seat>.pem`), obtain a
+  15-minute session kept strictly in memory, refresh proactively before expiry and on
+  `401`, and raise a foreman alarm (`workspace-basecamp` by default) if the key is
+  refused. During dual-accept migration, if a key's `device_id` is not yet in the
+  projection (`unknown_device`), the client falls back to a readable legacy token; an
+  explicitly revoked key (`device_revoked`) never falls back.
+- **Windows key file permissions:** Node's `mode: 0o600` is a no-op on Windows. Key
+  files under the user profile rely on Windows user-profile ACLs (and on a shared host
+  should be restricted with `icacls` to the owning user).
+- **LAN rate limits:** Unauthenticated `/v1/pair/init` and `/v1/pair/reveal` endpoints
+  (when running in standalone mode without an external roster) enforce per-client and
+  per-app aborted attempt caps; on an untrusted LAN, bind behind an authenticated proxy
+  or run in read-only projection mode.
+
+### Dual-accept revocation and break-glass before turning legacy auth off
+
+1. **Revoking a seat while legacy tokens are still enabled (`CHILLACKS_LEGACY_TOKENS=1`):**
+   Revoking a seat's paired key in the roster drops its key-authenticated streams within
+   one sync, **but while `CHILLACKS_LEGACY_TOKENS=1` its old static token still works**.
+   Always revoke the seat in the roster **and** remove its legacy entry from `tokens.json`
+   (via the roster's revoke + render command) until legacy tokens are disabled.
+2. **Pre-cutover check before setting `CHILLACKS_LEGACY_TOKENS=0` / `CHILLACKS_LEGACY_SIGNIN=0`:**
+   - Confirm zero `auth.legacy_used` log lines across a full scheduled cycle.
+   - Confirm at least **two** active human approver devices (for example, phone and laptop)
+     are enrolled with `portal:access`, `pair:approve`, `devices:revoke`, and
+     `devices:revoke_house` and have both signed into the portal cleanly.
+   - Keep `CHILLACKS_LEGACY_TOKENS=0` / `CHILLACKS_LEGACY_SIGNIN=0` reversible via
+     environment flag during burn-in before deleting `tokens.json` and `portal-auth.json`.
+3. **Break-glass recovery (total loss of all trusted human devices):**
+   Log into the host console directly (physical console or SSH), revoke the lost
+   approver device IDs in the authoritative roster, enroll a replacement human approver
+   via the host-console `--break-glass` bootstrap path, and emit a fresh signed
+   `devices.json`. Only if the roster host itself is unavailable, temporarily restart the
+   portal with `CHILLACKS_LEGACY_SIGNIN=1` from the local console to mint one emergency
+   sign-in link, then turn it back off as soon as a trusted device is paired.

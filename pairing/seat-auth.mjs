@@ -727,6 +727,15 @@ export function createChillacksClientAuth({
   }
 
   if (resolvedKeyFile) {
+    // During dual-accept migration (CHILLACKS_AUTH_MODE !== "pairing"), keep any
+    // readable legacy token ready ONLY as a fallback when this key's device_id is
+    // unknown/not yet in the server's projection (never on explicit device_revoked).
+    const fallbackLegacyToken =
+      authMode === "pairing"
+        ? ""
+        : (() => {
+            try { return readLegacyToken(); } catch { return ""; }
+          })();
     const client = createSeatAuthClient({
       baseUrl: hub,
       app: "chillacks",
@@ -739,15 +748,53 @@ export function createChillacksClientAuth({
       now,
       log,
     });
+    const canFallbackToLegacy = (err) =>
+      Boolean(
+        fallbackLegacyToken &&
+        err instanceof SeatKeyRefusedError &&
+        (err.code === "unknown_device" || err.code === "missing_device_id"),
+      );
+    let loggedFallback = false;
+    const noteFallback = (err) => {
+      if (!loggedFallback) {
+        loggedFallback = true;
+        try {
+          log(
+            `[seat-auth] seat "${seat}" key not in server projection (${err.code}); falling back to legacy token during dual-accept`,
+          );
+        } catch {}
+      }
+    };
     return {
       mode: "pairing",
       client,
-      legacyToken: "",
+      legacyToken: fallbackLegacyToken,
       async getHeaders(extra = {}) {
-        return client.authHeaders({ extra });
+        try {
+          return await client.authHeaders({ extra });
+        } catch (err) {
+          if (canFallbackToLegacy(err)) {
+            noteFallback(err);
+            return { ...extra, "x-chillacks-token": fallbackLegacyToken };
+          }
+          throw err;
+        }
       },
       async fetch(urlOrPath, init = {}) {
-        return client.fetchWithAuth(urlOrPath, init);
+        try {
+          return await client.fetchWithAuth(urlOrPath, init);
+        } catch (err) {
+          if (canFallbackToLegacy(err)) {
+            noteFallback(err);
+            const target = /^https?:\/\//i.test(urlOrPath) ? urlOrPath : `${hub.replace(/\/+$/, "")}${urlOrPath}`;
+            return fetchImpl(target, {
+              ...init,
+              headers: { ...(init.headers || {}), "x-chillacks-token": fallbackLegacyToken },
+              redirect: init.redirect ?? "error",
+            });
+          }
+          throw err;
+        }
       },
       invalidate() {
         client.invalidateSession();

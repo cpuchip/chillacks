@@ -543,82 +543,6 @@ try {
       const jSendPaired = await rSendPaired.json();
       check("dual-accept: paired seat alice DMs legacy seat legacy_bob", rSendPaired.status === 200 && jSendPaired.ok);
 
-      // Vouch enrollment: vouch_carol enrolls via seat-auth.mjs vouchEnroll
-      const carolKeyFile = path.join(TMP, "keys", "vouch_carol.pem");
-      const carolClient = createSeatAuthClient({
-        baseUrl: hubBase,
-        app: "chillacks",
-        seatName: "vouch_carol",
-        keyFile: carolKeyFile,
-        log: () => {},
-      });
-      const vouchRes = await carolClient.vouchEnroll({ voucherToken: legacyTokens.vouch_carol });
-      check("vouchEnroll enrolls vouch_carol with legacy token and verifies 15-min session",
-        Boolean(vouchRes.deviceId) && vouchRes.expiresAt > Date.now());
-
-      const rCarolWho = await carolClient.fetchWithAuth("/v1/whoami");
-      const jCarolWho = await rCarolWho.json();
-      check("vouched seat authenticates to /v1/whoami with 15-min Bearer session",
-        rCarolWho.status === 200 && jCarolWho.device_name === "vouch_carol");
-
-      // Single-use voucher: reusing vouch_carol's token for a second key fails (409) [vouch call 2/5]
-      const carolSecondClient = createSeatAuthClient({
-        baseUrl: hubBase,
-        app: "chillacks",
-        seatName: "vouch_carol",
-        keyPair: generateDeviceKeyPair("ed25519"),
-        log: () => {},
-      });
-      let reuseErr = "";
-      try { await carolSecondClient.vouchEnroll({ voucherToken: legacyTokens.vouch_carol }); } catch (e) { reuseErr = e.message; }
-      check("voucher is single-use (second enrollment refused 409)", reuseErr.includes("409"));
-
-      // 3-bad-voucher kill test [vouch calls 3, 4, 5 of 5/min limit]
-      const badKey = generateDeviceKeyPair("ed25519");
-      const reqFields = normalizeRequestFields({
-        v: PROTOCOL_VERSION,
-        app: "chillacks",
-        device_kind: "seat",
-        device_name: "vouch_dave",
-        scopes: ["chat:read", "chat:send"],
-        alg: badKey.alg,
-        pubkey: badKey.publicKey,
-      });
-      const rD = randomHex(32);
-      const commitD = computeCommitment(reqFields, rD);
-      const iRes = await (await fetch(`${hubBase}/v1/pair/init`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...reqFields, commit_d: commitD }),
-      })).json();
-      const popSig = signBytes(badKey.alg, badKey.privateKeyPem, buildPopMessage({ request_id: iRes.request_id, commit_d: commitD, r_d: rD, r_s: iRes.r_s }));
-      await fetch(`${hubBase}/v1/pair/reveal`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ request_id: iRes.request_id, r_d: rD, pop_sig: popSig }),
-      });
-      let killStatus = 0;
-      let killCode = "";
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const vr = await fetch(`${hubBase}/v1/pair/vouch`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: "Voucher wrong_token_value_123456" },
-          body: JSON.stringify({ request_id: iRes.request_id, fingerprint: badKey.fingerprint }),
-        });
-        const vj = await vr.json();
-        killStatus = vr.status;
-        killCode = vj.error;
-      }
-      check("3 wrong vouchers permanently kill pending seat request", killStatus === 403 && killCode === "request_killed", `${killStatus} ${killCode}`);
-
-      // 6th vouch in 60s hits per-client vouchRateLimit (429 rate_limited)
-      const rRate = await fetch(`${hubBase}/v1/pair/vouch`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Voucher ${legacyTokens.vouch_dave}` },
-        body: JSON.stringify({ request_id: iRes.request_id, fingerprint: badKey.fingerprint }),
-      });
-      check("6th vouch attempt in 60s hits vouchRateLimit (429)", rRate.status === 429);
-
       // --- LIVE REVOCATION DRILL ON HUB (SSE + WS + watch.mjs) ---
       const aliceToken = await aliceClient.getSessionToken();
 
@@ -754,28 +678,111 @@ try {
       await hub.stop();
     }
 
-    // Seat-name mismatch check on fresh hub (independent rate-limit bucket)
+    // Standalone authoritative hub (CHILLACKS_PAIRING=1, no roster pubkey):
+    // local vouch enrollment, durable pairing-state.json persistence, single-use,
+    // 3-bad-voucher kill, 429 rate limit, seat-name mismatch, and legacy-off vouch refusal.
+    const standDir = path.join(TMP, "hub-standalone");
+    fs.mkdirSync(standDir, { recursive: true });
+    writeAtomicJson(path.join(standDir, "tokens.json"), legacyTokens);
+    const standPort = await freePort();
+    const standBase = `http://127.0.0.1:${standPort}`;
+    const hubStand = spawnHub({
+      port: standPort,
+      dir: standDir,
+      env: {
+        CHILLACKS_PAIRING: "1",
+        CHILLACKS_LEGACY_TOKENS: "1",
+      },
+    });
+    await hubStand.ready;
+    try {
+      const carolKeyFile = path.join(TMP, "keys", "vouch_carol.pem");
+      const carolClient = createSeatAuthClient({
+        baseUrl: standBase,
+        app: "chillacks",
+        seatName: "vouch_carol",
+        keyFile: carolKeyFile,
+        log: () => {},
+      });
+      const vouchRes = await carolClient.vouchEnroll({ voucherToken: legacyTokens.vouch_carol });
+      check("standalone hub: vouchEnroll enrolls vouch_carol with legacy token and verifies 15-min session",
+        Boolean(vouchRes.deviceId) && vouchRes.expiresAt > Date.now());
+
+      const rCarolWho = await carolClient.fetchWithAuth("/v1/whoami");
+      const jCarolWho = await rCarolWho.json();
+      check("standalone hub: vouched seat authenticates to /v1/whoami with 15-min Bearer session",
+        rCarolWho.status === 200 && jCarolWho.device_name === "vouch_carol");
+      check("standalone hub: durable pairing-state.json persists vouched seat by default",
+        fs.existsSync(path.join(standDir, "pairing-state.json")));
+
+      // Single-use voucher: reusing vouch_carol's token for a second key fails (409) [vouch call 2/5]
+      const carolSecondClient = createSeatAuthClient({
+        baseUrl: standBase,
+        app: "chillacks",
+        seatName: "vouch_carol",
+        keyPair: generateDeviceKeyPair("ed25519"),
+        log: () => {},
+      });
+      let reuseErr = "";
+      try { await carolSecondClient.vouchEnroll({ voucherToken: legacyTokens.vouch_carol }); } catch (e) { reuseErr = e.message; }
+      check("standalone hub: voucher is single-use (second enrollment refused 409)", reuseErr.includes("409"));
+
+      // 3-bad-voucher kill test [vouch calls 3, 4, 5 of 5/min limit]
+      const badKey = generateDeviceKeyPair("ed25519");
+      const reqFields = normalizeRequestFields({
+        v: PROTOCOL_VERSION,
+        app: "chillacks",
+        device_kind: "seat",
+        device_name: "vouch_dave",
+        scopes: ["chat:read", "chat:send"],
+        alg: badKey.alg,
+        pubkey: badKey.publicKey,
+      });
+      const rD = randomHex(32);
+      const commitD = computeCommitment(reqFields, rD);
+      const iRes = await (await fetch(`${standBase}/v1/pair/init`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...reqFields, commit_d: commitD }),
+      })).json();
+      const popSig = signBytes(badKey.alg, badKey.privateKeyPem, buildPopMessage({ request_id: iRes.request_id, commit_d: commitD, r_d: rD, r_s: iRes.r_s }));
+      await fetch(`${standBase}/v1/pair/reveal`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ request_id: iRes.request_id, r_d: rD, pop_sig: popSig }),
+      });
+      let killStatus = 0;
+      let killCode = "";
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const vr = await fetch(`${standBase}/v1/pair/vouch`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Voucher wrong_token_value_123456" },
+          body: JSON.stringify({ request_id: iRes.request_id, fingerprint: badKey.fingerprint }),
+        });
+        const vj = await vr.json();
+        killStatus = vr.status;
+        killCode = vj.error;
+      }
+      check("standalone hub: 3 wrong vouchers permanently kill pending seat request", killStatus === 403 && killCode === "request_killed", `${killStatus} ${killCode}`);
+
+      // 6th vouch in 60s hits per-client vouchRateLimit (429 rate_limited)
+      const rRate = await fetch(`${standBase}/v1/pair/vouch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Voucher ${legacyTokens.vouch_dave}` },
+        body: JSON.stringify({ request_id: iRes.request_id, fingerprint: badKey.fingerprint }),
+      });
+      check("standalone hub: 6th vouch attempt in 60s hits vouchRateLimit (429)", rRate.status === 429);
+    } finally {
+      await hubStand.stop();
+    }
+
+    // Seat-name mismatch check on fresh standalone hub (independent rate-limit bucket)
     const hubMismatchPort = await freePort();
-    const nowMis = Date.now();
-    writeAtomicJson(
-      devicesPath,
-      signProjectionEnvelope(
-        {
-          app: "chillacks",
-          version: 9,
-          generated_at: nowMis,
-          expires_at: nowMis + 300_000,
-          devices: [makeDevice({ device_id: "dev_bob", device_name: "bob", keyPair: bobKey, status: "active" })],
-        },
-        rosterKey.privateKeyPem,
-      ),
-    );
     const hubMis = spawnHub({
       port: hubMismatchPort,
-      dir: hubDir,
+      dir: standDir,
       env: {
-        CHILLACKS_ROSTER_PUBKEY_FILE: rosterPubFile,
-        CHILLACKS_DEVICES: devicesPath,
+        CHILLACKS_PAIRING: "1",
         CHILLACKS_LEGACY_TOKENS: "1",
       },
     });
@@ -790,12 +797,38 @@ try {
       });
       let mismatchErr = "";
       try { await mismatchClient.vouchEnroll({ voucherToken: legacyTokens.vouch_dave }); } catch (e) { mismatchErr = e.message; }
-      check("vouch seat-name mismatch refused (403 voucher_seat_mismatch)", mismatchErr.includes("403") && mismatchErr.includes("voucher_seat_mismatch"));
+      check("standalone hub: vouch seat-name mismatch refused (403 voucher_seat_mismatch)", mismatchErr.includes("403") && mismatchErr.includes("voucher_seat_mismatch"));
     } finally {
       await hubMis.stop();
     }
 
-    // Legacy-off cutover check: CHILLACKS_LEGACY_TOKENS=0 refuses old tokens & vouching
+    // Legacy-off vouch refusal on standalone hub (CHILLACKS_LEGACY_TOKENS=0)
+    const hubStandOffPort = await freePort();
+    const hubStandOff = spawnHub({
+      port: hubStandOffPort,
+      dir: standDir,
+      env: {
+        CHILLACKS_PAIRING: "1",
+        CHILLACKS_LEGACY_TOKENS: "0",
+      },
+    });
+    await hubStandOff.ready;
+    try {
+      const daveOff = createSeatAuthClient({
+        baseUrl: `http://127.0.0.1:${hubStandOffPort}`,
+        app: "chillacks",
+        seatName: "vouch_dave",
+        keyPair: generateDeviceKeyPair("ed25519"),
+        log: () => {},
+      });
+      let offVouchErr = "";
+      try { await daveOff.vouchEnroll({ voucherToken: legacyTokens.vouch_dave }); } catch (e) { offVouchErr = e.message; }
+      check("legacy-off (CHILLACKS_LEGACY_TOKENS=0): legacy voucher enrollment refused 401", offVouchErr.includes("401"));
+    } finally {
+      await hubStandOff.stop();
+    }
+
+    // Legacy-off cutover check on projection hub: CHILLACKS_LEGACY_TOKENS=0 refuses old tokens while paired seats succeed
     const hubOffPort = await freePort();
     const nowCut = Date.now();
     const cutEnv = signProjectionEnvelope(
@@ -824,17 +857,6 @@ try {
         headers: { "x-chillacks-token": legacyTokens.legacy_bob },
       });
       check("legacy-off (CHILLACKS_LEGACY_TOKENS=0): static x-chillacks-token refused 401", rOldTok.status === 401);
-
-      const daveOff = createSeatAuthClient({
-        baseUrl: `http://127.0.0.1:${hubOffPort}`,
-        app: "chillacks",
-        seatName: "vouch_dave",
-        keyPair: generateDeviceKeyPair("ed25519"),
-        log: () => {},
-      });
-      let offVouchErr = "";
-      try { await daveOff.vouchEnroll({ voucherToken: legacyTokens.vouch_dave }); } catch (e) { offVouchErr = e.message; }
-      check("legacy-off (CHILLACKS_LEGACY_TOKENS=0): legacy voucher enrollment refused 401", offVouchErr.includes("401"));
 
       const bobCut = createSeatAuthClient({
         baseUrl: `http://127.0.0.1:${hubOffPort}`,
@@ -881,7 +903,7 @@ try {
             device_id: "dev_phone_trusted",
             device_kind: "human",
             device_name: "owner-phone",
-            scopes: ["chat:read", "chat:send", "pair:approve", "devices:revoke"],
+            scopes: ["portal:access", "chat:read", "chat:send", "pair:approve", "devices:revoke"],
             keyPair: trustedPhone,
           }),
         ],
@@ -939,67 +961,59 @@ try {
         verTrustedRes.headers.get("set-cookie").includes("HttpOnly") &&
         verTrustedRes.headers.get("set-cookie").includes("SameSite=Strict"));
 
-      // New browser initiates commit-before-reveal pairing
-      const browserReq = normalizeRequestFields({
-        v: PROTOCOL_VERSION,
-        app: "chillacks",
-        device_kind: "human",
-        device_name: "owner-laptop",
-        scopes: ["chat:read", "chat:send"],
-        alg: newBrowser.alg,
-        pubkey: newBrowser.publicKey,
-      });
-      const rD = randomHex(32);
-      const commitD = computeCommitment(browserReq, rD);
-      const pInit = await (await fetch(`${pBase}/v1/pair/init`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...browserReq, commit_d: commitD }),
-      })).json();
-      const pPop = signBytes(newBrowser.alg, newBrowser.privateKeyPem, buildPopMessage({ request_id: pInit.request_id, commit_d: commitD, r_d: rD, r_s: pInit.r_s }));
-      await fetch(`${pBase}/v1/pair/reveal`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ request_id: pInit.request_id, r_d: rD, pop_sig: pPop }),
-      });
-      const sas = deriveComparisonCode(browserReq, rD, pInit.r_s);
-
-      // Trusted phone lists pending: MUST NOT contain comparison_code (M1)
-      const pendRes = await (await fetch(`${pBase}/v1/pair/pending`, {
-        headers: { authorization: `Bearer ${verTrusted.session_token}` },
-      })).json();
-      check("portal /v1/pair/pending shows pending laptop WITHOUT comparison_code",
-        pendRes.pending.length === 1 &&
-        pendRes.pending[0].device_name === "owner-laptop" &&
-        pendRes.pending[0].comparison_code === undefined);
-
-      // Trusted phone approves laptop with the 6-digit comparison code
-      const appRes = await fetch(`${pBase}/v1/pair/approve`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${verTrusted.session_token}`,
+      // In projection mode, central house.roster enrolls the new laptop and emits signed devices.json v2
+      const pEnv2 = signProjectionEnvelope(
+        {
+          app: "chillacks",
+          version: 2,
+          generated_at: fakeNow,
+          expires_at: fakeNow + 300_000,
+          devices: [
+            makeDevice({
+              device_id: "dev_phone_trusted",
+              device_kind: "human",
+              device_name: "owner-phone",
+              scopes: ["portal:access", "chat:read", "chat:send", "pair:approve", "devices:revoke"],
+              keyPair: trustedPhone,
+            }),
+            makeDevice({
+              device_id: "dev_owner_laptop",
+              device_kind: "human",
+              device_name: "owner-laptop",
+              scopes: ["portal:access", "chat:read", "chat:send"],
+              keyPair: newBrowser,
+            }),
+          ],
         },
-        body: JSON.stringify({ request_id: pInit.request_id, comparison_code: sas.code }),
-      });
-      const appJson = await appRes.json();
-      check("trusted device approves new browser with 6-digit code", appRes.status === 200 && Boolean(appJson.device_id));
+        rosterKey.privateKeyPem,
+      );
+      writeAtomicJson(pDevicesPath, pEnv2);
 
-      // New browser authenticates via challenge/verify and opens /events SSE stream with its HttpOnly cookie
-      const chLaptop = await (await fetch(`${pBase}/v1/auth/challenge`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ device_id: appJson.device_id }),
-      })).json();
+      // New browser authenticates via challenge/verify once v2 reloads and opens /events SSE stream with its HttpOnly cookie
+      let chLaptop = null;
+      const laptopLoaded = await waitUntil(async () => {
+        const r = await fetch(`${pBase}/v1/auth/challenge`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ device_id: "dev_owner_laptop" }),
+        });
+        if (r.status === 200) {
+          chLaptop = await r.json();
+          return true;
+        }
+        return false;
+      }, 4000);
+      check("signed devices.json v2 reloads live on portal and unlocks owner-laptop", laptopLoaded);
+
       const sigLaptop = signBytes(
         newBrowser.alg,
         newBrowser.privateKeyPem,
-        buildAuthMessage({ app: "chillacks", device_id: appJson.device_id, challenge_id: chLaptop.challenge_id, nonce: chLaptop.nonce }),
+        buildAuthMessage({ app: "chillacks", device_id: "dev_owner_laptop", challenge_id: chLaptop.challenge_id, nonce: chLaptop.nonce }),
       );
       const verLaptopRes = await fetch(`${pBase}/v1/auth/verify`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ device_id: appJson.device_id, challenge_id: chLaptop.challenge_id, signature: sigLaptop }),
+        body: JSON.stringify({ device_id: "dev_owner_laptop", challenge_id: chLaptop.challenge_id, signature: sigLaptop }),
       });
       const laptopCookie = (verLaptopRes.headers.get("set-cookie") || "").split(";")[0];
 
@@ -1025,11 +1039,11 @@ try {
         evClosed = true;
       })();
 
-      // LIVE PORTAL REVOCATION DRILL: signed devices.json v2 revokes the laptop!
-      const pEnv2 = signProjectionEnvelope(
+      // LIVE PORTAL REVOCATION DRILL: signed devices.json v3 revokes the laptop!
+      const pEnv3 = signProjectionEnvelope(
         {
           app: "chillacks",
-          version: 2,
+          version: 3,
           generated_at: fakeNow,
           expires_at: fakeNow + 300_000,
           devices: [
@@ -1037,14 +1051,14 @@ try {
               device_id: "dev_phone_trusted",
               device_kind: "human",
               device_name: "owner-phone",
-              scopes: ["chat:read", "chat:send", "pair:approve", "devices:revoke"],
+              scopes: ["portal:access", "chat:read", "chat:send", "pair:approve", "devices:revoke"],
               keyPair: trustedPhone,
             }),
             makeDevice({
-              device_id: appJson.device_id,
+              device_id: "dev_owner_laptop",
               device_kind: "human",
               device_name: "owner-laptop",
-              scopes: ["chat:read", "chat:send"],
+              scopes: ["portal:access", "chat:read", "chat:send"],
               keyPair: newBrowser,
               status: "revoked",
             }),
@@ -1052,7 +1066,7 @@ try {
         },
         rosterKey.privateKeyPem,
       );
-      writeAtomicJson(pDevicesPath, pEnv2);
+      writeAtomicJson(pDevicesPath, pEnv3);
 
       const portalStreamDropped = await waitUntil(() => evClosed && portal.activeWatchers === 0, 3000);
       await evDrain;
@@ -1068,6 +1082,126 @@ try {
       check("stale projection on portal fails closed with 503 projection_stale", rStalePortal.status === 503);
     } finally {
       await portal.close();
+    }
+
+    // Standalone authoritative portal (pairingEnabled=true, no rosterPubkey):
+    // commit-before-reveal, passkey-entry /pending (no comparison_code), and trusted 6-digit approval.
+    const pStandDir = path.join(TMP, "portal-standalone");
+    fs.mkdirSync(pStandDir, { recursive: true });
+    writeAtomicJson(path.join(pStandDir, "tokens.json"), { owner: "tok_portal_owner_1234567890" });
+    fs.writeFileSync(
+      path.join(pStandDir, "room.jsonl"),
+      JSON.stringify({ id: 1, from: "alice", to: "owner", text: "welcome", ts: new Date().toISOString() }) + "\n",
+    );
+    const pStandState = path.join(pStandDir, "portal-pairing-state.json");
+    const seedStore = new PairingStore({ persistPath: pStandState });
+    seedStore.saveDevice(
+      makeDevice({
+        device_id: "dev_phone_trusted",
+        device_kind: "human",
+        device_name: "owner-phone",
+        scopes: ["portal:access", "chat:read", "chat:send", "pair:approve", "devices:revoke"],
+        keyPair: trustedPhone,
+      }),
+    );
+
+    const portalStand = createPortalServer({
+      host: "127.0.0.1",
+      port: 0,
+      me: "owner",
+      dir: pStandDir,
+      pairingEnabled: true,
+      pairingStateFile: pStandState,
+      legacySignin: false,
+      startPresence: false,
+      watchArchive: false,
+      log: () => {},
+    });
+    const standAddr = await portalStand.listen();
+    const pStandBase = `http://127.0.0.1:${standAddr.port}`;
+    try {
+      const chT = await (await fetch(`${pStandBase}/v1/auth/challenge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_id: "dev_phone_trusted" }),
+      })).json();
+      const sigT = signBytes(
+        trustedPhone.alg,
+        trustedPhone.privateKeyPem,
+        buildAuthMessage({ app: "chillacks", device_id: "dev_phone_trusted", challenge_id: chT.challenge_id, nonce: chT.nonce }),
+      );
+      const verT = await (await fetch(`${pStandBase}/v1/auth/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_id: "dev_phone_trusted", challenge_id: chT.challenge_id, signature: sigT }),
+      })).json();
+
+      const standLaptopKey = generateDeviceKeyPair("ecdsa-p256-sha256");
+      const browserReq = normalizeRequestFields({
+        v: PROTOCOL_VERSION,
+        app: "chillacks",
+        device_kind: "human",
+        device_name: "owner-laptop",
+        scopes: ["portal:access", "chat:read", "chat:send"],
+        alg: standLaptopKey.alg,
+        pubkey: standLaptopKey.publicKey,
+      });
+      const rD = randomHex(32);
+      const commitD = computeCommitment(browserReq, rD);
+      const pInit = await (await fetch(`${pStandBase}/v1/pair/init`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...browserReq, commit_d: commitD }),
+      })).json();
+      const pPop = signBytes(standLaptopKey.alg, standLaptopKey.privateKeyPem, buildPopMessage({ request_id: pInit.request_id, commit_d: commitD, r_d: rD, r_s: pInit.r_s }));
+      await fetch(`${pStandBase}/v1/pair/reveal`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ request_id: pInit.request_id, r_d: rD, pop_sig: pPop }),
+      });
+      const sas = deriveComparisonCode(browserReq, rD, pInit.r_s);
+
+      // Trusted phone lists pending: MUST NOT contain comparison_code (M1)
+      const pendRes = await (await fetch(`${pStandBase}/v1/pair/pending`, {
+        headers: { authorization: `Bearer ${verT.session_token}` },
+      })).json();
+      check("standalone portal: /v1/pair/pending shows pending laptop WITHOUT comparison_code",
+        pendRes.pending.length === 1 &&
+        pendRes.pending[0].device_name === "owner-laptop" &&
+        pendRes.pending[0].comparison_code === undefined);
+
+      // Trusted phone approves laptop with the 6-digit comparison code
+      const appRes = await fetch(`${pStandBase}/v1/pair/approve`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${verT.session_token}`,
+        },
+        body: JSON.stringify({ request_id: pInit.request_id, comparison_code: sas.code }),
+      });
+      const appJson = await appRes.json();
+      check("standalone portal: trusted device approves new browser with 6-digit code", appRes.status === 200 && Boolean(appJson.device_id));
+
+      const chL = await (await fetch(`${pStandBase}/v1/auth/challenge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_id: appJson.device_id }),
+      })).json();
+      const sigL = signBytes(
+        standLaptopKey.alg,
+        standLaptopKey.privateKeyPem,
+        buildAuthMessage({ app: "chillacks", device_id: appJson.device_id, challenge_id: chL.challenge_id, nonce: chL.nonce }),
+      );
+      const verLRes = await fetch(`${pStandBase}/v1/auth/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_id: appJson.device_id, challenge_id: chL.challenge_id, signature: sigL }),
+      });
+      const lCookie = (verLRes.headers.get("set-cookie") || "").split(";")[0];
+      const rLConvs = await fetch(`${pStandBase}/conversations`, { headers: { cookie: lCookie } });
+      check("standalone portal: approved browser cookie accesses /conversations (200)", rLConvs.status === 200);
+    } finally {
+      await portalStand.close();
     }
   }
 
@@ -1099,4 +1233,4 @@ try {
 
 console.log(`\n${passCount} passed, ${failCount} failed`);
 if (failCount > 0) process.exit(1);
-console.log("ALL GREEN — T365 House Device Pairing Stage 2.");
+console.log("ALL GREEN: T365 House Device Pairing Stage 2.");
