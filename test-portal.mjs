@@ -818,12 +818,13 @@ try {
         child.on("close", (code) => resolve({ code, out: out.trim(), err: err.trim() }));
       });
     const results = await Promise.all(Array.from({ length: N }, runOne));
-    const allZero = results.every((r) => r.code === 0 && r.out.includes("/signin?code=once_"));
+    const failed = results.filter((r) => r.code !== 0 || !r.out.includes("/signin?code=once_"));
+    const allZero = failed.length === 0;
     const stored = fs.existsSync(raceAuthFile) ? JSON.parse(fs.readFileSync(raceAuthFile, "utf8")) : { codes: [] };
     check(
       "20 parallel CLI signins preserve all 20 codes via file locking",
       allZero && Array.isArray(stored.codes) && stored.codes.length === N,
-      `allZero=${allZero} stored=${stored.codes?.length}`,
+      `allZero=${allZero} stored=${stored.codes?.length}${failed.length ? ` err=${failed.map((f) => `${f.code}:${f.err}`).join("; ")}` : ""}`,
     );
   }
 } finally {

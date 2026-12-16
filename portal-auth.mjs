@@ -22,24 +22,45 @@ function sleepMs(ms) {
   Atomics.wait(SLEEP_BUF, 0, 0, Math.max(1, ms));
 }
 
+function isTransientWinFsErr(err) {
+  return Boolean(err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES"));
+}
+
 function withFileLock(filePath, fn) {
   if (!filePath) return fn();
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = `${filePath}.lock`;
+  const ownerTag = `${process.pid} ${Date.now()} ${crypto.randomBytes(8).toString("hex")}`;
   const deadline = Date.now() + LOCK_WAIT_MS;
   let acquired = false;
+  let absentPermErrors = 0;
   while (!acquired) {
     try {
       const fd = fs.openSync(lockPath, "wx", 0o600);
       try {
-        fs.writeSync(fd, `${process.pid} ${Date.now()}\n`);
+        fs.writeSync(fd, `${ownerTag}\n`);
       } finally {
         fs.closeSync(fd);
       }
       acquired = true;
     } catch (err) {
-      if (err && err.code !== "EEXIST") throw err;
+      const isExist = Boolean(err && err.code === "EEXIST");
+      // On Windows NTFS, opening a lockfile during another process's unlink
+      // (STATUS_DELETE_PENDING) surfaces as EPERM/EACCES/EBUSY rather than EEXIST.
+      if (!isExist && !isTransientWinFsErr(err)) throw err;
+      if (!isExist) {
+        if (!fs.existsSync(lockPath)) {
+          absentPermErrors += 1;
+          if (absentPermErrors >= 20) throw err;
+        } else {
+          absentPermErrors = 0;
+        }
+        if (Date.now() >= deadline) throw err;
+        sleepMs(5 + Math.floor(Math.random() * 12));
+        continue;
+      }
+      absentPermErrors = 0;
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
@@ -47,7 +68,8 @@ function withFileLock(filePath, fn) {
           continue;
         }
       } catch {
-        // lock disappeared between open and stat; retry immediately
+        // lock disappeared or was transiently busy between open and stat; retry
+        sleepMs(2 + Math.floor(Math.random() * 6));
         continue;
       }
       if (Date.now() >= deadline) {
@@ -59,7 +81,18 @@ function withFileLock(filePath, fn) {
   try {
     return fn();
   } finally {
-    try { fs.unlinkSync(lockPath); } catch {}
+    for (let attempt = 0; attempt < 15; attempt++) {
+      try {
+        const current = fs.readFileSync(lockPath, "utf8").trim();
+        if (current && current !== ownerTag) break;
+        fs.unlinkSync(lockPath);
+        break;
+      } catch (err) {
+        if (err && err.code === "ENOENT") break;
+        if (!isTransientWinFsErr(err)) break;
+        sleepMs(5 + attempt * 5);
+      }
+    }
   }
 }
 
@@ -77,7 +110,7 @@ const cleanText = (s, max = 80) =>
     .slice(0, max);
 
 export function openAuthStore(filePath) {
-  function load() {
+  function load({ throwOnBusy = false } = {}) {
     if (!filePath || !fs.existsSync(filePath)) return { v: 1, codes: [], sessions: [] };
     for (let attempt = 0; ; attempt++) {
       try {
@@ -88,11 +121,12 @@ export function openAuthStore(filePath) {
           sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
         };
       } catch (err) {
-        const retryable = err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES");
-        if (retryable && attempt < 5) {
+        if (err && err.code === "ENOENT") return { v: 1, codes: [], sessions: [] };
+        if (isTransientWinFsErr(err) && attempt < 15) {
           sleepMs(5 + attempt * 5);
           continue;
         }
+        if (throwOnBusy && isTransientWinFsErr(err)) throw err;
         return { v: 1, codes: [], sessions: [] };
       }
     }
@@ -130,7 +164,7 @@ export function openAuthStore(filePath) {
       const cleanName = cleanText(name, 64);
       if (!cleanName) throw new Error("a sign-in name is required");
       return withFileLock(filePath, () => {
-        const data = load();
+        const data = load({ throwOnBusy: true });
         // Prune codes older than 24h past expiry so the file stays bounded.
         const keepAfter = now - 24 * 60 * 60 * 1000;
         data.codes = data.codes.filter((c) => c && Number.isFinite(c.expires) && c.expires >= keepAfter);
@@ -162,7 +196,7 @@ export function openAuthStore(filePath) {
       if (typeof code !== "string" || !code.trim()) return null;
       const h = sha256(code.trim());
       return withFileLock(filePath, () => {
-        const data = load();
+        const data = load({ throwOnBusy: true });
         const row = data.codes.find((c) => c && eqHex(c.hash, h));
         if (!row || row.used !== null || !Number.isFinite(row.expires) || now > row.expires) return null;
         row.used = now;
@@ -222,7 +256,7 @@ export function openAuthStore(filePath) {
     revokeSession(id, { now = Date.now() } = {}) {
       if (typeof id !== "string" || !id) return false;
       return withFileLock(filePath, () => {
-        const data = load();
+        const data = load({ throwOnBusy: true });
         const row = data.sessions.find((s) => s && s.id === id);
         if (!row) return false;
         if (row.revoked === null) {
@@ -236,7 +270,7 @@ export function openAuthStore(filePath) {
     /** Revokes all active sessions (optionally for one name). */
     revokeAll(name = null, { now = Date.now() } = {}) {
       return withFileLock(filePath, () => {
-        const data = load();
+        const data = load({ throwOnBusy: true });
         let count = 0;
         for (const s of data.sessions) {
           if (!s || s.revoked !== null) continue;
