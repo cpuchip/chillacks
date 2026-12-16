@@ -584,14 +584,17 @@ if (LURKER) {
 }
 
 // --- inbound: SSE from the hub, retrying forever --------------------------
-async function listen() {
-  const streamHeaders = await auth.getHeaders({ "content-type": "application/json" });
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(ME)}&box=${encodeURIComponent(os.hostname())}&client=claude`, {
-    headers: streamHeaders,
-    redirect: "error",
-  });
+async function listen(onConnected) {
+  const res = await auth.fetch(
+    `${HUB}/stream?agent=${encodeURIComponent(ME)}&box=${encodeURIComponent(os.hostname())}&client=claude`,
+    {
+      headers: { "content-type": "application/json" },
+      redirect: "error",
+    },
+  );
   if (res.status === 401) auth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
+  if (typeof onConnected === "function") onConnected();
   console.error(`[chillacks] ${ME} joined the room`);
 
   const reader = res.body.getReader();
@@ -645,8 +648,7 @@ async function run() {
   let backoff = 500;
   for (;;) {
     try {
-      await listen();
-      backoff = 500;
+      await listen(() => { backoff = 500; });
     } catch (e) {
       if (e instanceof SeatKeyRefusedError) {
         console.error(`[chillacks] ${ME}: key refused (${e.code}); stopping stream until key is re-enrolled`);

@@ -416,11 +416,15 @@ async function catchUp() {
   }
   for (const m of mine.sort((a, b) => a.id - b.id)) if (m.id > state.lastDm) await inboundSafe(m);
 }
+let roomDelay = 1000;
 async function listen() {
-  const headers = await hubAuth.getHeaders();
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=stewards`, { headers, redirect: "error" });
+  const res = await hubAuth.fetch(
+    `${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=stewards`,
+    { redirect: "error" },
+  );
   if (res.status === 401) hubAuth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
+  roomDelay = 1000;
   log(`${SEAT} holds its stream; waking ${WAKE_TO}`);
   await catchUp();
   const reader = res.body.getReader();
@@ -447,16 +451,15 @@ async function listen() {
 
 // --- run -----------------------------------------------------------------------
 async function roomLoop() {
-  let delay = 1000;
   for (;;) {
-    try { await listen(); delay = 1000; } catch (e) {
+    try { await listen(); } catch (e) {
       if (e instanceof SeatKeyRefusedError) {
         log(`room: key refused (${e.code}); stopping`);
         process.exit(5);
       }
-      log(`room: ${e.message}; retry in ${delay} ms`);
-      await new Promise((r) => setTimeout(r, delay));
-      delay = Math.min(delay * 2, 15_000);
+      log(`room: ${e.message}; retry in ${roomDelay} ms`);
+      await new Promise((r) => setTimeout(r, roomDelay));
+      roomDelay = Math.min(roomDelay * 2, 15_000);
     }
   }
 }

@@ -197,14 +197,19 @@ if (DELIVER === "inbox" && process.platform !== "win32") {
 }
 
 // --- the stream, retrying forever, same shape as channel.mjs --------------------
+let refused = 0;
+let delay = 1000;
 async function listen() {
   // redirect "error": a hub that answers with a redirect must not get this seat's credential carried to another address
-  const headers = await auth.getHeaders();
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=${encodeURIComponent(process.env.CHILLACKS_CLIENT || "claude")}`, { headers, redirect: "error" });
+  const res = await auth.fetch(
+    `${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=${encodeURIComponent(process.env.CHILLACKS_CLIENT || "claude")}`,
+    { redirect: "error" },
+  );
   if (res.status === 401) auth.invalidate();
   if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`stream ${res.status}`), { auth: true });
   if (!res.ok) throw new Error(`stream ${res.status}`);
   refused = 0;
+  delay = 1000;
   log(`joined the room as this seat's listener; delivering by ${DELIVER}`);
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -231,13 +236,10 @@ async function listen() {
   throw new Error("stream ended");
 }
 
-let refused = 0;
 async function run() {
-  let delay = 1000;
   for (;;) {
     try {
       await listen();
-      delay = 1000;
     } catch (e) {
       if (e instanceof SeatKeyRefusedError) {
         log(`the hub refuses this seat's key (${e.code}); stopping`);

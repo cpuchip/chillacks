@@ -871,7 +871,13 @@ async function runCli(argv) {
       process.exit(2);
     }
     const key = ensureSeatKey(keyPath, { alg, force });
-    console.log(JSON.stringify({ key_file: key.keyFile, alg: key.alg, fingerprint: key.fingerprint }, null, 2));
+    console.log(JSON.stringify({
+      ...(seat ? { seat } : {}),
+      key_file: key.keyFile,
+      alg: key.alg,
+      public_key: key.publicKey,
+      fingerprint: key.fingerprint,
+    }, null, 2));
     return;
   }
 
@@ -927,11 +933,18 @@ async function runCli(argv) {
     const app = argValue(argv, "--app", "chillacks");
     const seat = argValue(argv, "--seat", process.env.CHILLACKS_AGENT || "");
     const keyPath = argValue(argv, "--key", process.env.CHILLACKS_KEY_FILE || (seat ? defaultSeatKeyPath(seat) : ""));
+    const deviceId = argValue(argv, "--device", argValue(argv, "--device-id", process.env.CHILLACKS_DEVICE_ID || ""));
     if (!seat || !keyPath) {
-      console.error("usage: seat-auth.mjs verify --seat <name> [--hub <url>] [--app chillacks] [--key <path>]");
+      console.error("usage: seat-auth.mjs verify --seat <name> [--hub <url>] [--app chillacks] [--key <path>] [--device <id>]");
       process.exit(2);
     }
-    const client = createSeatAuthClient({ baseUrl: hub, app, seatName: seat, keyFile: keyPath });
+    const client = createSeatAuthClient({
+      baseUrl: hub,
+      app,
+      seatName: seat,
+      keyFile: keyPath,
+      deviceId: deviceId || null,
+    });
     const auth = await client.authenticate();
     const whoRes = await client.fetchWithAuth("/v1/whoami");
     const who = await whoRes.json();

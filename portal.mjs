@@ -1143,11 +1143,14 @@ export function createPortalServer({
     while (!stopped) {
       presenceAbort = new AbortController();
       try {
-        const streamHeaders = await hubAuth.getHeaders({ "content-type": "application/json" });
-        const res = await fetchImpl(`${hub}/stream?agent=${encodeURIComponent(me)}&box=${encodeURIComponent(os.hostname())}&client=portal`, {
-          headers: streamHeaders,
-          signal: presenceAbort.signal,
-        });
+        const res = await hubAuth.fetch(
+          `${hub}/stream?agent=${encodeURIComponent(me)}&box=${encodeURIComponent(os.hostname())}&client=portal`,
+          {
+            headers: { "content-type": "application/json" },
+            signal: presenceAbort.signal,
+            redirect: "error",
+          },
+        );
         if (res.status === 401) hubAuth.invalidate();
         if (!res.ok) throw new Error(`stream ${res.status}`);
         log(`[portal] present in the room as ${me}`);

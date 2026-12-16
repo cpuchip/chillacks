@@ -210,11 +210,15 @@ function render(msg) {
 }
 
 // --- the stream, retrying forever, same shape as channel.mjs -----------------
+let delay = 1000;
 async function listen(thread) {
-  const headers = await auth.getHeaders();
-  const res = await fetch(`${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=codex`, { headers, redirect: "error" });
+  const res = await auth.fetch(
+    `${HUB}/stream?agent=${encodeURIComponent(SEAT)}&box=${encodeURIComponent(os.hostname())}&client=codex`,
+    { redirect: "error" },
+  );
   if (res.status === 401) auth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
+  delay = 1000;
   console.error(`[codex-bridge] ${SEAT} joined the room as its listener; forwarding to thread ${thread}`);
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -242,11 +246,9 @@ async function listen(thread) {
 
 async function run() {
   const thread = await discoverThread();
-  let delay = 1000;
   for (;;) {
     try {
       await listen(thread);
-      delay = 1000;
     } catch (e) {
       if (e instanceof SeatKeyRefusedError) {
         console.error(`[codex-bridge] ${SEAT}: key refused (${e.code}); stopping`);
