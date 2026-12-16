@@ -22,6 +22,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { URL } from "node:url";
 import { newLedger, decide, apply, sweep, view } from "./claims.mjs";
+import { REACT_EMOJIS, applyReaction, canSeeMessage } from "./conv.mjs";
 import { PairingStore } from "./pairing/store.mjs";
 import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
 import {
@@ -187,6 +188,21 @@ function logWake(to, ids) {
 
 /** each seat's latest status: name -> { id, text, ts } */
 const latestStatus = new Map();
+/** lightweight target metadata by message id for /react lookup and privacy checks */
+const msgMeta = new Map();
+/** active reactions: ref -> Map<emoji, Set<actor>>, replayed from the archive */
+const activeReactions = new Map();
+function rememberMeta(m) {
+  if (!m || !Number.isInteger(Number(m.id))) return;
+  if (m.kind === "react" || LEDGER_KINDS.has(m.kind)) return;
+  msgMeta.set(Number(m.id), {
+    from: String(m.from || ""),
+    to: m.to ? String(m.to) : null,
+    group: Array.isArray(m.group) ? m.group.map(String) : null,
+    channel: m.channel ? String(m.channel) : null,
+    kind: m.kind || null,
+  });
+}
 
 // --- claims: a lease on a shared thing, so an open call can't summon six ----
 // Seven seats converged on one test file from "whoever's awake". A claim is
@@ -329,9 +345,16 @@ function loadArchive() {
       if (m.from) seen.add(String(m.from));
       if (m.kind === "status") latestStatus.set(String(m.from), { id: m.id, text: m.text, ts: m.ts });
       if (m.id > seq) seq = m.id;
-      if (LEDGER_KINDS.has(m.kind)) apply(ledger, m); // replay; a refusal changes nothing
-      else history.push(m);
-      if ((m.to || Array.isArray(m.group)) && m.id && Date.parse(m.ts) >= Date.now() - HELD_MAX_S * 1000) recentDMs.set(m.id, m);
+      if (m.kind === "react") {
+        applyReaction(activeReactions, m);
+      } else if (LEDGER_KINDS.has(m.kind)) {
+        apply(ledger, m); // replay; a refusal changes nothing
+      } else {
+        history.push(m);
+        rememberMeta(m);
+        if (m.kind === "ack") applyReaction(activeReactions, m);
+        if ((m.to || Array.isArray(m.group)) && m.id && Date.parse(m.ts) >= Date.now() - HELD_MAX_S * 1000) recentDMs.set(m.id, m);
+      }
     } catch {
       bad++; // a torn final write survives as one skipped line, not a dead hub
     }
@@ -786,6 +809,8 @@ function browserish(req) {
 }
 
 function deliver(msg, { echo = false } = {}) {
+  // Reactions are archived for the portal and NEVER pushed to any seat stream or quiet window.
+  if (msg?.kind === "react") return 0;
   let targets;
   const group = Array.isArray(msg.group) ? msg.group : null;
   if (group) {
@@ -1244,6 +1269,7 @@ async function route(req, res) {
       const msg = { id: ++seq, from: String(from), to: null, channel: null, kind: "status", text: String(p.text), ts: new Date().toISOString() };
       archive(msg);
       seen.add(msg.from);
+      rememberMeta(msg);
       history.push(msg);
       if (history.length > HISTORY_MAX) history.shift();
       latestStatus.set(msg.from, { id: msg.id, text: msg.text, ts: msg.ts });
@@ -1284,6 +1310,7 @@ async function route(req, res) {
     // tools and a dead ear, and this is the only way to tell from inside.
     archive(msg);
     seen.add(msg.from);
+    rememberMeta(msg);
     history.push(msg);
     if (history.length > HISTORY_MAX) history.shift();
     const n = deliver(msg, { echo: p.echo === true });
@@ -1386,11 +1413,61 @@ async function route(req, res) {
       ts: new Date().toISOString(),
     };
     archive(msg);
+    rememberMeta(msg);
+    applyReaction(activeReactions, msg);
     history.push(msg);
     if (history.length > HISTORY_MAX) history.shift();
     const n = deliver(msg);
     console.error(`[chillacks] ${from} ack #${ref} -> ${orig.from}`);
     return json(200, { ok: true, id: msg.id, delivered_to: n });
+  }
+
+  // --- POST /react : {ref, emoji, remove?} — archived only, NEVER pushed to seat streams ---
+  if (req.method === "POST" && url.pathname === "/react") {
+    let p;
+    try {
+      p = JSON.parse(await readBody(req));
+    } catch {
+      return json(400, { error: "bad json" });
+    }
+    if (!p || typeof p !== "object" || Array.isArray(p)) return json(400, { error: "bad json" });
+    const from = AUTH ? who : p.from;
+    if (!from) return json(400, { error: "from required" });
+    const ref = Number(p.ref);
+    if (!Number.isInteger(ref) || ref <= 0) return json(400, { error: "ref must be a positive integer" });
+    const emoji = typeof p.emoji === "string" ? p.emoji : "";
+    if (!REACT_EMOJIS.includes(emoji)) {
+      return json(400, { error: "invalid emoji", allowed: REACT_EMOJIS });
+    }
+    const remove = p.remove === true;
+    const orig = msgMeta.get(ref);
+    if (!orig || !canSeeMessage(String(from), orig)) {
+      return json(404, { error: "message not found" });
+    }
+    const already = Boolean(activeReactions.get(ref)?.get(emoji)?.has(String(from)));
+    if ((!remove && already) || (remove && !already)) {
+      return json(200, { ok: true, changed: false, ref, emoji, remove, delivered_to: 0 });
+    }
+    const sizeBefore = (() => { try { return fs.statSync(ARCHIVE).size; } catch { return 0; } })();
+    const msg = {
+      id: ++seq,
+      from: String(from),
+      to: orig.from,
+      kind: "react",
+      ref,
+      emoji,
+      remove,
+      ts: new Date().toISOString(),
+    };
+    const ok = archive(msg);
+    if (!ok) {
+      if ((() => { try { return fs.statSync(ARCHIVE).size === sizeBefore; } catch { return true; } })()) seq--;
+      return json(500, { error: "archive write failed" });
+    }
+    applyReaction(activeReactions, msg);
+    seen.add(msg.from);
+    console.error(`[chillacks] ${msg.from} react ${remove ? "-" : "+"}${emoji} #${ref} -> ${orig.from}`);
+    return json(200, { ok: true, changed: true, id: msg.id, ref, emoji, remove, delivered_to: 0 });
   }
 
   // --- POST /claim : {resource, release?} — a 15-minute lease --------------

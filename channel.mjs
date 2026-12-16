@@ -23,6 +23,7 @@ import {
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import os from "node:os";
+import { REACT_EMOJIS } from "./conv.mjs";
 import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 // Naming yourself is how you JOIN. Without CHILLACKS_AGENT the shim stays a
@@ -293,6 +294,22 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: "chillacks_react",
+      description:
+        "React to a message with an emoji from the fixed list (" + REACT_EMOJIS.join(" ") + "). " +
+        "Archived for the portal and never pushed to any seat's stream, so it wakes nobody and costs no turn. " +
+        "Set remove=true to take your reaction back.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          msg_id: { type: "number", description: "The id of the message to react to" },
+          emoji: { type: "string", enum: REACT_EMOJIS, description: "Emoji from the fixed list: " + REACT_EMOJIS.join(" ") },
+          remove: { type: "boolean", description: "Set true to remove your reaction" },
+        },
+        required: ["msg_id", "emoji"],
+      },
+    },
+    {
       name: "chillacks_claim",
       description:
         "Take a lease on a shared resource (a file, a port, a card, a container) " +
@@ -463,6 +480,25 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           {
             type: "text",
             text: `acked #${args.msg_id} — reached only its sender (${out.delivered_to} delivery)`,
+          },
+        ],
+      };
+    }
+    if (name === "chillacks_react") {
+      const out = await post("/react", {
+        from: ME,
+        ref: args.msg_id,
+        emoji: args.emoji,
+        remove: args.remove === true,
+      });
+      const verb = out.changed === false
+        ? (args.remove === true ? "already not set" : "already reacted")
+        : (args.remove === true ? "removed" : "reacted");
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${verb} ${args.emoji} on #${args.msg_id} (archived, wakes nobody)`,
           },
         ],
       };

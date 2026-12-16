@@ -15,6 +15,62 @@ export const TAIL_MAX = 20; // unread is counted over each conversation's last 2
 export const IDLE_DAYS = 7; // a row idle longer than this folds under "show older"
 export const GROUP_MAX = 8; // the hub's limit on a group DM, the sender included
 export const REPLY_WINDOW_MS = 24 * 3600 * 1000; // a 1:1 reply this soon after the owner wrote in a group counts as a reply to it
+export const REACT_EMOJIS = ["👀", "👍", "✅", "❤️", "😄", "🎉"];
+export const DEFAULT_ACK_EMOJI = "✅";
+
+/** Return the emoji a legacy ack maps to when it should show as a badge, or null when it has words and stays a line. */
+export function ackReactionEmoji(m) {
+  if (!m || m.kind !== "ack" || !Number.isFinite(Number(m.ref))) return null;
+  const txt = String(m.text == null ? "" : m.text).trim();
+  if (!txt || txt === "ack #" + Number(m.ref)) return DEFAULT_ACK_EMOJI;
+  if (REACT_EMOJIS.includes(txt)) return txt;
+  return null;
+}
+
+/** Whether `actor` may see (and react to) message `m`. Visibility of reactions follows the target message. */
+export function canSeeMessage(actor, m) {
+  if (!actor || !m || typeof m !== "object") return false;
+  if (Array.isArray(m.group) && m.group.length) return m.group.includes(actor);
+  if (m.to) return String(m.from) === actor || String(m.to) === actor;
+  return true;
+}
+
+/** Apply one reaction record (or badge-form legacy ack) into a Map<ref, Map<emoji, Set<actor>>>.
+ *  Returns true if the active set changed, false if it was a no-op or invalid. */
+export function applyReaction(map, m) {
+  if (!map || !m || typeof m !== "object") return false;
+  const ref = Number(m.ref);
+  if (!Number.isFinite(ref) || ref <= 0) return false;
+  const from = m.from == null ? "" : String(m.from);
+  if (!from) return false;
+  let emoji = null;
+  let remove = false;
+  if (m.kind === "react") {
+    emoji = typeof m.emoji === "string" ? m.emoji : "";
+    if (!REACT_EMOJIS.includes(emoji)) return false;
+    remove = m.remove === true;
+  } else if (m.kind === "ack") {
+    emoji = ackReactionEmoji(m);
+    if (!emoji) return false;
+  } else {
+    return false;
+  }
+  let byEmoji = map.get(ref);
+  if (remove) {
+    if (!byEmoji) return false;
+    const set = byEmoji.get(emoji);
+    if (!set || !set.delete(from)) return false;
+    if (!set.size) byEmoji.delete(emoji);
+    if (!byEmoji.size) map.delete(ref);
+    return true;
+  }
+  if (!byEmoji) map.set(ref, (byEmoji = new Map()));
+  let set = byEmoji.get(emoji);
+  if (!set) byEmoji.set(emoji, (set = new Set()));
+  if (set.has(from)) return false;
+  set.add(from);
+  return true;
+}
 
 /** The conversation a message belongs to. */
 export function convKey(m) {
@@ -115,7 +171,10 @@ export function foldIdle(rows, nowMs, tsOf) {
 }
 
 export const CLIENT_LIB = [
-  `const TAIL_MAX = ${TAIL_MAX}, IDLE_DAYS = ${IDLE_DAYS}, GROUP_MAX = ${GROUP_MAX};`,
+  `const TAIL_MAX = ${TAIL_MAX}, IDLE_DAYS = ${IDLE_DAYS}, GROUP_MAX = ${GROUP_MAX}, REACT_EMOJIS = ${JSON.stringify(REACT_EMOJIS)}, DEFAULT_ACK_EMOJI = ${JSON.stringify(DEFAULT_ACK_EMOJI)};`,
+  ackReactionEmoji,
+  canSeeMessage,
+  applyReaction,
   convKey,
   convKind,
   convMembers,
@@ -132,13 +191,14 @@ export const CLIENT_LIB = [
 /** The portal's index of the archive: one pass at start, then fed each new line the tail reads. It keeps where each
  *  line sits in the file (offset and length), not the messages, so paging back reads only the lines it returns. */
 export function createConvIndex(me) {
-  let convs, entries, all, senders, groupsOfMe;
+  let convs, entries, all, senders, groupsOfMe, reactions;
   function reset() {
     convs = new Map(["all"].map((k) => [k, newConv(k)]));
     entries = new Map(); // key -> [{ id, off, len }]
     all = [];
     senders = new Map(); // name -> last ts it sent
     groupsOfMe = new Map(); // seat -> Set of group keys the owner started that hold it
+    reactions = new Map(); // ref -> Map<emoji, Set<actor>>
   }
   reset();
 
@@ -161,6 +221,14 @@ export function createConvIndex(me) {
 
   function add(m, off, len) {
     if (!m || typeof m !== "object" || !Number.isFinite(Number(m.id))) return;
+    // Reactions are archived for the portal, but never count as messages, unread, or last lines.
+    if (m.kind === "react") {
+      applyReaction(reactions, m);
+      return;
+    }
+    if (m.kind === "ack") {
+      applyReaction(reactions, m);
+    }
     // Every line read is indexed: the tail never reads a line twice, so there is nothing to skip here. (bumpConv
     // skips counting an id at or below the last, which only an archive written out of order would hold.)
     const e = { id: Number(m.id), off, len };
@@ -214,11 +282,28 @@ export function createConvIndex(me) {
     }));
   }
 
+  function reactionsFor(ids) {
+    const out = {};
+    for (const rawId of ids || []) {
+      const id = Number(rawId);
+      const byEmoji = reactions.get(id);
+      if (!byEmoji || !byEmoji.size) continue;
+      const obj = {};
+      for (const emoji of REACT_EMOJIS) {
+        const set = byEmoji.get(emoji);
+        if (set && set.size) obj[emoji] = [...set];
+      }
+      if (Object.keys(obj).length) out[id] = obj;
+    }
+    return out;
+  }
+
   return {
     add,
     page,
     list,
     reset,
+    reactionsFor,
     get: (key) => convs.get(key),
     seats: () => [...senders].map(([name, last_ts]) => ({ name, last_ts })),
     get size() {

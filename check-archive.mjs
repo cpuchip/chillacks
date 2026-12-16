@@ -50,7 +50,13 @@ lines.forEach((line, i) => {
   }
   if (!Number.isInteger(m.id)) problems.push(`line ${i + 1}: id is not an integer`);
   if (typeof m.from !== "string" || !m.from) problems.push(`line ${i + 1}: missing from`);
-  if (typeof m.text !== "string") problems.push(`line ${i + 1}: missing text`);
+  if (m.kind === "react") {
+    if (!Number.isInteger(m.ref) || m.ref <= 0) problems.push(`line ${i + 1}: bad react ref`);
+    if (typeof m.emoji !== "string" || !m.emoji) problems.push(`line ${i + 1}: missing react emoji`);
+    if (typeof m.remove !== "boolean") problems.push(`line ${i + 1}: bad react remove`);
+  } else if (typeof m.text !== "string") {
+    problems.push(`line ${i + 1}: missing text`);
+  }
   if (m.to !== null && typeof m.to !== "string") problems.push(`line ${i + 1}: bad to`);
   // a group DM: archived once, to null, the members a list of names
   if (m.group !== undefined && !(Array.isArray(m.group) && m.group.length >= 2 && m.group.every((g) => typeof g === "string" && g) && m.to === null))
