@@ -203,6 +203,20 @@ try {
       `status=${g1.status}/${g2.status}`,
     );
 
+    // A browser sends "Origin: null" with a form from a no-referrer page, which the same-origin check refuses.
+    check(
+      "the sign-in page lets the browser send its origin to this portal (header and meta agree)",
+      g1.headers.get("referrer-policy") === "same-origin" && h1.includes('<meta name="referrer" content="same-origin">') && !h1.includes("no-referrer"),
+      `header=${g1.headers.get("referrer-policy")}`,
+    );
+    const nullOrigin = await fetch(`${base}/signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "null" },
+      body: new URLSearchParams({ code }).toString(),
+      redirect: "manual",
+    });
+    check("POST /signin with Origin: null is still refused (403)", nullOrigin.status === 403, `status=${nullOrigin.status}`);
+
     // Redeem via POST /signin -> 303 redirect + HttpOnly SameSite=Strict cookie
     const p1 = await fetch(`${base}/signin`, {
       method: "POST",

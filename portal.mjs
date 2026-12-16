@@ -343,15 +343,21 @@ function navHeader(active, extra = "") {
   return `<header class="nav"><h1>CHILLACKS</h1><nav>${link("/", "Room", "room")}${link("/seats", "Seats", "seats")}${link("/sessions", "Sessions", "sessions")}</nav>${extra}</header>`;
 }
 
-function pageShell(title, active, body, script = "") {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>${esc(title)}</title><style>${SHARED_CSS}</style></head><body>${active ? navHeader(active) : ""}<main class="wrap">${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`;
+function pageShell(title, active, body, script = "", referrer = "no-referrer") {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="${referrer}"><title>${esc(title)}</title><style>${SHARED_CSS}</style></head><body>${active ? navHeader(active) : ""}<main class="wrap">${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`;
 }
+
+// Under no-referrer a browser sends "Origin: null" with this form, and the same-origin check on POST /signin refuses it.
+// same-origin sends the real origin to this portal and still nothing to any other site.
+const SIGNIN_REFERRER = "same-origin";
 
 function signinConfirmPage(code) {
   return pageShell(
     "chillacks sign in",
     "",
     `<div class="card"><h2>Sign in to chillacks</h2><p>This link signs this browser in to the chillacks portal. It works once.</p><form method="post" action="/signin"><input type="hidden" name="code" value="${esc(code)}"><button type="submit" class="go">Sign in</button></form></div>`,
+    "",
+    SIGNIN_REFERRER,
   );
 }
 
@@ -1517,7 +1523,7 @@ export function createPortalServer({
         if (!auth.peekCode(qCode, { now: t })) {
           return sendHtml(res, 403, signedOutPage("That link was already used or has expired. Ask for a new one."));
         }
-        return sendHtml(res, 200, signinConfirmPage(qCode));
+        return sendHtml(res, 200, signinConfirmPage(qCode), { "referrer-policy": SIGNIN_REFERRER });
       }
       if (req.method !== "POST") {
         return sendJson(res, 405, { error: "GET or POST" });
