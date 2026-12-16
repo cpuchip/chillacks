@@ -751,8 +751,11 @@ export function createChillacksClientAuth({
     const canFallbackToLegacy = (err) =>
       Boolean(
         fallbackLegacyToken &&
-        err instanceof SeatKeyRefusedError &&
-        (err.code === "unknown_device" || err.code === "missing_device_id"),
+        ((err instanceof SeatKeyRefusedError &&
+          (err.code === "unknown_device" || err.code === "missing_device_id")) ||
+          (err instanceof SeatTransientAuthError &&
+            err.status === 503 &&
+            err.code === "projection_stale")),
       );
     let loggedFallback = false;
     const noteFallback = (err) => {

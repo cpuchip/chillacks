@@ -615,9 +615,16 @@ zero-dependency library under `pairing/` (`crypto.mjs`, `store.mjs`, `protocol.m
   authoritative house roster and arrives as a newly signed `devices.json` envelope; local
   mutating `/v1/pair/*` and `/v1/devices/:id/*` writes return `409 projection_read_only`
   so a subsequent projection can never silently wipe a local approval or undo a local
-  revoke. Anti-rollback versions and retired keys persist across restarts by default in
-  `<archive>/pairing-state.json` (hub) and `<archive>/portal-pairing-state.json` (portal),
-  overrideable with `CHILLACKS_PAIRING_STATE`.
+  revoke. Anti-rollback versions, retired keys, and the last valid signed projection
+  envelope persist across restarts by default in `<archive>/pairing-state.json` (hub)
+  and `<archive>/portal-pairing-state.json` (portal), overrideable with
+  `CHILLACKS_PAIRING_STATE`. Age alone never refuses an active device on a validly
+  signed projection: cold starts accept an old validly signed file and fall back to the
+  re-verified last good signed copy if `devices.json` is missing or tampered, refusing
+  key sign-in (`503 projection_stale`) only when no valid copy exists. Wrong signature,
+  wrong app, and version rollback remain refused, and revocations drop streams
+  immediately. Reload logs stay quiet when the device set has not changed, logging once
+  when the list goes stale (over 5 minutes) and once when it recovers.
 - **Portal scope separation:** `portal.mjs` accepts paired devices only when
   `device_kind === "human"` and scopes include `"portal:access"` (on both Bearer tokens
   and `HttpOnly` `dev_` cookies). Seat keys can never sign into the portal or act as the
@@ -627,8 +634,10 @@ zero-dependency library under `pairing/` (`crypto.mjs`, `store.mjs`, `protocol.m
   15-minute session kept strictly in memory, refresh proactively before expiry and on
   `401`, and raise a foreman alarm (`workspace-basecamp` by default) if the key is
   refused. During dual-accept migration, if a key's `device_id` is not yet in the
-  projection (`unknown_device`), the client falls back to a readable legacy token; an
-  explicitly revoked key (`device_revoked`) never falls back.
+  projection (`unknown_device`) or no valid projection exists yet
+  (`503 projection_stale`), the client falls back to a readable legacy token; an
+  explicitly revoked key (`device_revoked`) or bad signature (`invalid_signature`)
+  never falls back.
 - **Windows key file permissions:** Node's `mode: 0o600` is a no-op on Windows. Key
   files under the user profile rely on Windows user-profile ACLs (and on a shared host
   should be restricted with `icacls` to the owning user).

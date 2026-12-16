@@ -48,7 +48,7 @@ import { PairingStore } from "./pairing/store.mjs";
 import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
 import {
   resolveRosterPublicKey,
-  loadSignedProjectionFile,
+  loadOrRestoreProjectionFile,
   watchSignedProjectionFile,
 } from "./pairing/projection.mjs";
 import { createChillacksClientAuth } from "./pairing/seat-auth.mjs";
@@ -1054,6 +1054,8 @@ export function createPortalServer({
   let pairingStore = null;
   let pairingEngine = null;
   let devicesWatcher = null;
+  let hasLoadedProjection = false;
+  let initialProjectionStale = false;
   if (pairingActive) {
     pairingStore = new PairingStore({
       persistPath: PAIRING_STATE_FILE || null,
@@ -1066,19 +1068,32 @@ export function createPortalServer({
       projectionMaxAgeMs,
     });
     if (projectionMode) {
-      const initProj = loadSignedProjectionFile({
+      const initProj = loadOrRestoreProjectionFile({
         store: pairingStore,
         filePath: DEVICES_FILE,
         rosterPubkey: resolvedRosterKey,
         expectedApp: "chillacks",
         now: now(),
       });
-      if (initProj.ok) {
+      if (initProj.ok && !initProj.restored) {
+        hasLoadedProjection = true;
+        initialProjectionStale = Boolean(initProj.stale);
         log(`[portal] devices.json loaded (v${initProj.version}, ${initProj.count} device(s))`);
+        if (initProj.stale) {
+          log(`[portal] devices.json is stale (v${initProj.version}; keeping last valid list active)`);
+        }
+      } else if (initProj.ok && initProj.restored) {
+        hasLoadedProjection = true;
+        initialProjectionStale = Boolean(initProj.stale);
+        log(
+          `[portal] devices.json unavailable at startup (${initProj.fallbackCode}: ${initProj.fallbackMessage}); using re-verified last good signed copy (v${initProj.version}, ${initProj.count} device(s))`,
+        );
+        if (initProj.stale) {
+          log(`[portal] devices.json is stale (v${initProj.version}; keeping last valid list active)`);
+        }
       } else {
-        // Fail closed at startup rather than serving an old cached projection from state file.
         pairingStore.projection = null;
-        log(`[portal] devices.json not ready (${initProj.code}: ${initProj.message}); failing closed`);
+        log(`[portal] devices.json not ready (${initProj.code}: ${initProj.message}); refusing key sign-in until a valid signed copy arrives`);
       }
     }
   }
@@ -1244,18 +1259,26 @@ export function createPortalServer({
       rosterPubkey: resolvedRosterKey,
       expectedApp: "chillacks",
       now,
+      maxAgeMs: projectionMaxAgeMs,
+      initialStale: initialProjectionStale,
       debounceMs: 60,
       pollMs: 500,
       onReload(res) {
-        log(`[portal] devices.json reloaded (v${res.version}, dropped=${res.droppedDeviceIds.length})`);
         for (const devId of res.droppedDeviceIds) dropDeviceWatchers(devId);
         dropInvalidWatchers();
+        if (!hasLoadedProjection || res.changed || res.droppedDeviceIds.length > 0) {
+          log(`[portal] devices.json reloaded (v${res.version}, dropped=${res.droppedDeviceIds.length})`);
+        }
+        hasLoadedProjection = true;
       },
       onError(err) {
         log(`[portal] devices.json reload refused (${err.code}): ${err.message}`);
-        if (err.code === "projection_stale" && pairingStore.projection) {
-          pairingStore.projection = { ...pairingStore.projection, expires_at: 0 };
-          dropInvalidWatchers();
+      },
+      onStaleChange({ stale, version, ageMs }) {
+        if (stale) {
+          log(`[portal] devices.json is stale (v${version}, age ${Math.round(ageMs / 1000)}s; keeping last valid list active)`);
+        } else {
+          log(`[portal] devices.json recovered (v${version})`);
         }
       },
     });

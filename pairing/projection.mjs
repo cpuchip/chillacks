@@ -122,6 +122,10 @@ export function loadSignedProjectionFile({
       app: res.app,
       version: res.version,
       count: res.count,
+      stale: Boolean(res.stale),
+      changed: Boolean(res.changed),
+      generated_at: res.generated_at,
+      expires_at: res.expires_at,
       droppedDeviceIds,
     };
   } catch (err) {
@@ -135,10 +139,61 @@ export function loadSignedProjectionFile({
 }
 
 /**
+ * Cold-start loader: tries `filePath` first; if missing, unreadable, tampered,
+ * wrong-app, or rolled back, falls back to the re-verified last good signed
+ * projection persisted in `store`. Fails closed (`store.projection = null`)
+ * only when no valid signed copy exists at all (T273 2026-12-07 ruling).
+ */
+export function loadOrRestoreProjectionFile({
+  store,
+  filePath,
+  rosterPubkey,
+  expectedApp,
+  now = Date.now(),
+  allowVersionReset = false,
+}) {
+  const res = loadSignedProjectionFile({
+    store,
+    filePath,
+    rosterPubkey,
+    expectedApp,
+    now,
+    allowVersionReset,
+  });
+  if (res.ok) {
+    return { ...res, restored: false };
+  }
+  const restored = store.restoreLastSignedProjection(rosterPubkey, {
+    expectedApp,
+    now,
+    allowVersionReset,
+  });
+  if (restored.ok) {
+    return {
+      ok: true,
+      restored: true,
+      fallbackCode: res.code,
+      fallbackMessage: res.message,
+      app: restored.app,
+      version: restored.version,
+      count: restored.count,
+      stale: Boolean(restored.stale),
+      changed: false,
+      generated_at: restored.generated_at,
+      expires_at: restored.expires_at,
+      droppedDeviceIds: [],
+    };
+  }
+  store.projection = null;
+  return res;
+}
+
+/**
  * Watches `path.dirname(filePath)` for changes to `path.basename(filePath)`
- * with debounce, calling `onReload(result)` on each reload. Also installs an
- * optional lightweight mtime poll fallback so platforms with missed fs.watch
- * events still converge within one sync.
+ * with debounce, calling `onReload(result)` on each reload and `onStaleChange`
+ * once on fresh->stale and stale->fresh transitions. Also installs a lightweight
+ * mtime poll fallback so platforms with missed fs.watch events still converge
+ * within one sync.
  */
 export function watchSignedProjectionFile({
   store,
@@ -146,15 +201,20 @@ export function watchSignedProjectionFile({
   rosterPubkey,
   expectedApp,
   now = () => Date.now(),
+  maxAgeMs = 300_000,
+  initialStale = false,
   debounceMs = 80,
   pollMs = 1000,
   onReload = () => {},
   onError = () => {},
+  onStaleChange = () => {},
 }) {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
   let lastMtimeMs = 0;
   let lastSize = -1;
+  let wasStale = Boolean(initialStale);
+  let lastErrorKey = null;
   let timer = null;
   let watcher = null;
   let poller = null;
@@ -168,9 +228,27 @@ export function watchSignedProjectionFile({
     }
   }
 
+  function checkStale() {
+    if (!store.projection) return;
+    const t = now();
+    const curStale = store.isProjectionStale(t, maxAgeMs);
+    if (curStale !== wasStale) {
+      wasStale = curStale;
+      const ageMs = Number.isFinite(store.projection.updated_at)
+        ? Math.max(0, t - store.projection.updated_at)
+        : 0;
+      onStaleChange({ stale: curStale, version: store.projection.version, ageMs });
+    }
+  }
+
   function reloadNow(force = false) {
     const st = statFile();
     if (!force && st && st.mtimeMs === lastMtimeMs && st.size === lastSize) {
+      checkStale();
+      return null;
+    }
+    if (!force && !st && lastSize === -1) {
+      checkStale();
       return null;
     }
     if (st) {
@@ -184,8 +262,17 @@ export function watchSignedProjectionFile({
       expectedApp,
       now: now(),
     });
-    if (res.ok) onReload(res);
-    else onError(res);
+    if (res.ok) {
+      lastErrorKey = null;
+      onReload(res);
+    } else {
+      const errKey = `${res.code}:${res.message}`;
+      if (errKey !== lastErrorKey) {
+        lastErrorKey = errKey;
+        onError(res);
+      }
+    }
+    checkStale();
     return res;
   }
 

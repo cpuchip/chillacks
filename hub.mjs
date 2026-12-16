@@ -26,7 +26,7 @@ import { PairingStore } from "./pairing/store.mjs";
 import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
 import {
   resolveRosterPublicKey,
-  loadSignedProjectionFile,
+  loadOrRestoreProjectionFile,
   watchSignedProjectionFile,
 } from "./pairing/projection.mjs";
 
@@ -546,22 +546,38 @@ if (PAIRING_ENABLED) {
   });
 
   if (PAIRING_PROJECTION_MODE) {
-    const initProj = loadSignedProjectionFile({
+    const initProj = loadOrRestoreProjectionFile({
       store: pairingStore,
       filePath: DEVICES_FILE,
       rosterPubkey: ROSTER_PUBKEY,
       expectedApp: "chillacks",
       now: Date.now(),
     });
-    if (initProj.ok) {
+    let hasLoadedProjection = false;
+    if (initProj.ok && !initProj.restored) {
+      hasLoadedProjection = true;
       console.error(
         `[chillacks] devices.json loaded (v${initProj.version}, ${initProj.count} device(s), app=chillacks)`,
       );
+      if (initProj.stale) {
+        console.error(
+          `[chillacks] devices.json is stale (v${initProj.version}; keeping last valid list active)`,
+        );
+      }
+    } else if (initProj.ok && initProj.restored) {
+      hasLoadedProjection = true;
+      console.error(
+        `[chillacks] ! devices.json unavailable at startup (${initProj.fallbackCode}: ${initProj.fallbackMessage}); using re-verified last good signed copy (v${initProj.version}, ${initProj.count} device(s))`,
+      );
+      if (initProj.stale) {
+        console.error(
+          `[chillacks] devices.json is stale (v${initProj.version}; keeping last valid list active)`,
+        );
+      }
     } else {
-      // Fail closed at startup rather than serving a cached projection from pairing-state.json.
       pairingStore.projection = null;
       console.error(
-        `[chillacks] ! devices.json not ready at startup (${initProj.code}: ${initProj.message}) — failing closed until a valid signed projection arrives`,
+        `[chillacks] ! devices.json not ready at startup (${initProj.code}: ${initProj.message}); refusing key sign-in until a valid signed projection arrives`,
       );
     }
     watchSignedProjectionFile({
@@ -569,19 +585,29 @@ if (PAIRING_ENABLED) {
       filePath: DEVICES_FILE,
       rosterPubkey: ROSTER_PUBKEY,
       expectedApp: "chillacks",
+      maxAgeMs: PROJECTION_MAX_AGE_MS,
+      initialStale: Boolean(initProj.ok && initProj.stale),
       debounceMs: 80,
       pollMs: 1000,
       onReload(res) {
-        console.error(
-          `[chillacks] devices.json reloaded (v${res.version}, ${res.count} device(s), dropped=${res.droppedDeviceIds.length})`,
-        );
         for (const devId of res.droppedDeviceIds) dropDeviceStreams(devId);
+        if (!hasLoadedProjection || res.changed || res.droppedDeviceIds.length > 0) {
+          console.error(
+            `[chillacks] devices.json reloaded (v${res.version}, ${res.count} device(s), dropped=${res.droppedDeviceIds.length})`,
+          );
+        }
+        hasLoadedProjection = true;
       },
       onError(err) {
         console.error(`[chillacks] ! devices.json reload refused (${err.code}): ${err.message}`);
-        if (err.code === "projection_stale" && pairingStore.projection) {
-          // Ensure an expired file on disk fails closed immediately rather than riding an old timer.
-          pairingStore.projection = { ...pairingStore.projection, expires_at: 0 };
+      },
+      onStaleChange({ stale, version, ageMs }) {
+        if (stale) {
+          console.error(
+            `[chillacks] devices.json is stale (v${version}, age ${Math.round(ageMs / 1000)}s; keeping last valid list active)`,
+          );
+        } else {
+          console.error(`[chillacks] devices.json recovered (v${version})`);
         }
       },
     });

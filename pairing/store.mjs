@@ -6,6 +6,24 @@ function makeAppRetiredKey(app, pubkey) {
   return `${app}\0${pubkey}`;
 }
 
+function canonicalDeviceSetDigest(devices) {
+  return JSON.stringify(
+    [...devices]
+      .filter((d) => d && d.device_id)
+      .map((d) => ({
+        device_id: d.device_id,
+        device_kind: d.device_kind || null,
+        device_name: d.device_name || null,
+        alg: d.alg || null,
+        pubkey: d.pubkey || null,
+        status: d.status || null,
+        revocation_scope: d.revocation_scope || null,
+        scopes: Array.isArray(d.scopes) ? [...d.scopes].sort() : [],
+      }))
+      .sort((a, b) => a.device_id.localeCompare(b.device_id)),
+  );
+}
+
 /**
  * Reference state store for devices, pending pairing requests, single-use auth challenges,
  * SHA-256-hashed sessions, consumed single-use voucher hashes, per-app and house-wide retired
@@ -32,6 +50,8 @@ export class PairingStore {
     this.houseRetiredPubkeys = new Set();
     /** @type {Map<string, number>} app -> highest accepted signed projection version (anti-rollback) */
     this.projectionVersions = new Map();
+    /** @type {Map<string, object>} app -> last valid signed projection envelope (for cold-start fallback, re-verified on load) */
+    this.lastSignedProjections = new Map();
     /** @type {Map<string, object>} request_id -> pending/terminal pairing request */
     this.requests = new Map();
     /** @type {Map<string, object>} challenge_id -> single-use auth challenge */
@@ -89,6 +109,13 @@ export class PairingStore {
           }
         }
       }
+      if (raw.last_signed_projections && typeof raw.last_signed_projections === 'object') {
+        for (const [appName, env] of Object.entries(raw.last_signed_projections)) {
+          if (env && typeof env === 'object' && !Array.isArray(env)) {
+            this.lastSignedProjections.set(appName, structuredClone(env));
+          }
+        }
+      }
       if (raw.projection && typeof raw.projection === 'object') {
         this.projection = structuredClone(raw.projection);
       }
@@ -111,6 +138,56 @@ export class PairingStore {
   }
 
   /**
+   * Returns true if a loaded projection has passed its expires_at or maxAgeMs.
+   * Age alone does not refuse active devices (T273 2026-12-07 ruling); callers
+   * use this to log stale/recovery transitions once.
+   */
+  isProjectionStale(now = Date.now(), maxAgeMs = 300_000) {
+    const meta = this.projection;
+    if (!meta) return false;
+    if (Number.isFinite(meta.expires_at) && now >= meta.expires_at) return true;
+    if (maxAgeMs !== null && Number.isFinite(meta.updated_at) && now - meta.updated_at >= maxAgeMs) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Cold-start fallback: re-verifies the persisted last valid signed projection
+   * envelope for `expectedApp` against `rosterPubkeyB64Url` (signature, app,
+   * version). Fails closed (projection = null) if no valid signed copy exists.
+   */
+  restoreLastSignedProjection(
+    rosterPubkeyB64Url,
+    { expectedApp, now = Date.now(), allowVersionReset = false } = {},
+  ) {
+    const saved = expectedApp ? this.lastSignedProjections.get(expectedApp) : null;
+    if (!saved) {
+      this.projection = null;
+      return {
+        ok: false,
+        code: 'projection_missing',
+        message: 'No persisted signed projection available',
+      };
+    }
+    try {
+      const res = this.loadSignedProjection(saved, rosterPubkeyB64Url, {
+        expectedApp,
+        now,
+        allowVersionReset,
+      });
+      return { ok: true, restored: true, ...res };
+    } catch (err) {
+      this.projection = null;
+      return {
+        ok: false,
+        code: err?.code || 'projection_invalid',
+        message: err?.message || String(err),
+      };
+    }
+  }
+
+  /**
    * Operator recovery: clear stored projection version counter for an app so a
    * rebuilt roster starting from version 1 can be loaded after explicit confirmation.
    */
@@ -123,18 +200,23 @@ export class PairingStore {
 
   /**
    * Verify and apply a signed house.roster projection envelope (spec Section 6.2).
-   * Fails closed on invalid signature, wrong app, expired envelope, or older
-   * projection version (anti-rollback, round-2 Medium #2). Re-delivering the same
-   * version is idempotent (round-3 Medium #2). Permanently retires any previously
-   * active key that disappeared, rotated away, or became revoked, and purges its
-   * active sessions and challenges.
+   * Refuses invalid signature, wrong app, or older projection version (anti-rollback,
+   * round-2 Medium #2). Age alone never refuses an otherwise valid signed projection
+   * (T273 2026-12-07 ruling) unless `rejectExpired: true` is passed explicitly.
+   * Re-delivering the same version is idempotent (round-3 Medium #2). Permanently
+   * retires any previously active key that disappeared, rotated away, or became
+   * revoked, and purges its active sessions and challenges.
    */
   loadSignedProjection(
     envelope,
     rosterPubkeyB64Url,
-    { expectedApp = null, now = Date.now(), allowVersionReset = false } = {},
+    { expectedApp = null, now = Date.now(), allowVersionReset = false, rejectExpired = false } = {},
   ) {
-    const verified = verifyProjectionEnvelope(envelope, rosterPubkeyB64Url, { expectedApp, now });
+    const verified = verifyProjectionEnvelope(envelope, rosterPubkeyB64Url, {
+      expectedApp,
+      now,
+      rejectExpired,
+    });
 
     const prevVersion = this.projectionVersions.get(verified.app);
     if (!allowVersionReset && prevVersion !== undefined && verified.version < prevVersion) {
@@ -145,6 +227,8 @@ export class PairingStore {
       );
     }
 
+    const hadProjection = Boolean(this.projection && (!this.projection.app || this.projection.app === verified.app));
+
     // Snapshot previous devices for this app so any active key that disappears,
     // rotates, or becomes revoked is permanently retired and its sessions purged.
     const previousDevices = [];
@@ -154,12 +238,16 @@ export class PairingStore {
         this.devices.delete(id);
       }
     }
+    const prevDigest = canonicalDeviceSetDigest(previousDevices);
 
     const activePubkeysInNew = new Set();
     const activeByIdInNew = new Map();
+    const nextDevices = [];
     for (const dev of verified.devices) {
       if (dev && dev.device_id) {
-        this.devices.set(dev.device_id, structuredClone(dev));
+        const copy = structuredClone(dev);
+        this.devices.set(dev.device_id, copy);
+        nextDevices.push(copy);
         if (dev.status === 'active' && dev.pubkey) {
           activePubkeysInNew.add(dev.pubkey);
           activeByIdInNew.set(dev.device_id, dev.pubkey);
@@ -171,6 +259,8 @@ export class PairingStore {
         }
       }
     }
+    const nextDigest = canonicalDeviceSetDigest(nextDevices);
+    const changed = !hadProjection || prevDigest !== nextDigest;
 
     for (const prev of previousDevices) {
       if (prev.pubkey && !activePubkeysInNew.has(prev.pubkey)) {
@@ -184,6 +274,7 @@ export class PairingStore {
     }
 
     this.projectionVersions.set(verified.app, verified.version);
+    this.lastSignedProjections.set(verified.app, structuredClone(envelope));
     this.projection = {
       app: verified.app,
       version: verified.version,
@@ -191,7 +282,15 @@ export class PairingStore {
       expires_at: verified.expires_at,
     };
     this._persist();
-    return { app: verified.app, version: verified.version, count: verified.devices.length };
+    return {
+      app: verified.app,
+      version: verified.version,
+      count: verified.devices.length,
+      stale: verified.stale,
+      changed,
+      generated_at: verified.generated_at,
+      expires_at: verified.expires_at,
+    };
   }
 
   _persist() {
@@ -205,6 +304,9 @@ export class PairingStore {
         ...(this.projection ? { projection: this.projection } : {}),
         ...(this.projectionVersions.size > 0
           ? { projection_versions: Object.fromEntries(this.projectionVersions.entries()) }
+          : {}),
+        ...(this.lastSignedProjections.size > 0
+          ? { last_signed_projections: Object.fromEntries(this.lastSignedProjections.entries()) }
           : {}),
         devices: [...this.devices.values()],
         used_vouchers: [...this.usedVouchers],

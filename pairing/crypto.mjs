@@ -404,7 +404,7 @@ export function signProjectionEnvelope(
 export function verifyProjectionEnvelope(
   envelope,
   rosterPubkeyB64Url,
-  { expectedApp = null, now = Date.now() } = {},
+  { expectedApp = null, now = Date.now(), rejectExpired = false } = {},
 ) {
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
     throw new ValidationError('invalid_projection', 'Projection envelope must be an object', 503);
@@ -437,7 +437,8 @@ export function verifyProjectionEnvelope(
       503,
     );
   }
-  if (now >= envelope.expires_at) {
+  const stale = now >= envelope.expires_at;
+  if (rejectExpired && stale) {
     throw new ValidationError('projection_stale', 'Signed projection envelope has expired', 503);
   }
   return {
@@ -446,6 +447,7 @@ export function verifyProjectionEnvelope(
     version: envelope.version,
     generated_at: envelope.generated_at,
     expires_at: envelope.expires_at,
+    stale,
     devices: envelope.devices,
   };
 }

@@ -655,7 +655,8 @@ try {
       });
       check("anti-rollback: older devices.json v1 cannot revive revoked alice", rRollback.status === 403);
 
-      // Expired projection -> fails closed 503 projection_stale
+      // Old validly signed projection (> 5 min past expires_at) keeps active bob authenticating (200)
+      // while revoked alice stays refused (403); age alone never refuses (T273 2026-12-07 ruling).
       const expiredEnv3 = signProjectionEnvelope(
         {
           app: "chillacks",
@@ -668,12 +669,12 @@ try {
       );
       writeAtomicJson(devicesPath, expiredEnv3);
       await sleep(350);
-      const rStale = await fetch(`${hubBase}/v1/auth/challenge`, {
+      const rStaleBob = await fetch(`${hubBase}/v1/auth/challenge`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ device_id: "dev_bob" }),
       });
-      check("expired devices.json fails closed with 503 projection_stale", rStale.status === 503);
+      check("old validly signed devices.json keeps active bob authenticating (200)", rStaleBob.status === 200);
     } finally {
       await hub.stop();
     }
@@ -1076,10 +1077,10 @@ try {
       const rRevokedLaptop = await fetch(`${pBase}/conversations`, { headers: { cookie: laptopCookie } });
       check("LIVE PORTAL REVOKE DRILL: revoked laptop cookie immediately rejected (401)", rRevokedLaptop.status === 401);
 
-      // Stale projection on portal fails closed 503
-      fakeNow += 400_000; // past expires_at
+      // Stale projection on portal (> 5 min past expires_at, within 15-min session) keeps trusted device working (200)
+      fakeNow += 400_000; // past expires_at, within 15-min session TTL
       const rStalePortal = await fetch(`${pBase}/conversations`, { headers: { cookie: trustedCookie } });
-      check("stale projection on portal fails closed with 503 projection_stale", rStalePortal.status === 503);
+      check("stale projection on portal keeps active trusted device working (200)", rStalePortal.status === 200);
     } finally {
       await portal.close();
     }

@@ -45,7 +45,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   seatSessionTtlMs: 900_000, // Seat session lifetime: 15 min (Ruling 3, review M5)
   browserSessionTtlMs: 86_400_000, // Browser session lifetime: 24 h (Ruling 3, review M5)
   maxSessionTtlMs: 86_400_000, // 24 h ceiling honoring Ruling 3 (review M5)
-  projectionMaxAgeMs: 300_000, // Default 5 min max age: fail closed whenever projection metadata goes stale (review M4)
+  projectionMaxAgeMs: 300_000, // 5 min stale-warning threshold (T273 2026-12-07 ruling: age alone never refuses)
+  failClosedOnStaleProjection: false, // explicit opt-in only; default keeps active devices working while projector/DB is down
   requireProjection: false, // Set true in projected deployments to fail closed if projection metadata is absent
 });
 
@@ -169,6 +170,9 @@ export class PairingEngine {
     this.verifyVoucher = typeof options.verifyVoucher === 'function' ? options.verifyVoucher : null;
     this.onSeatKeyRotated =
       typeof options.onSeatKeyRotated === 'function' ? options.onSeatKeyRotated : null;
+    this.onProjectionStaleChange =
+      typeof options.onProjectionStaleChange === 'function' ? options.onProjectionStaleChange : null;
+    this._projectionWasStale = false;
     this.initLimiter = new SlidingWindowLimiter({
       ...this.config.initRateLimit,
       maxKeys: this.config.maxLimiterKeys,
@@ -243,9 +247,16 @@ export class PairingEngine {
     this.store.recordAudit({ at: this.now(), kind, ...fields });
   }
 
+  isProjectionStale(nowMs = this.now()) {
+    return this.store.isProjectionStale(nowMs, this.config.projectionMaxAgeMs);
+  }
+
   /**
-   * Fails closed when a roster projection has expired or exceeded its max age,
-   * so a stopped sync watcher cannot leave a revoked device active (review M4).
+   * Requires a valid signed projection when `requireProjection` is true, failing
+   * closed (`503 projection_stale`) only when no valid copy exists. Per Michael's
+   * 2026-12-07 ruling (T273, A186 withdrawn), age alone never refuses active
+   * devices unless `failClosedOnStaleProjection: true` is opted into explicitly;
+   * stale/recovery transitions notify `onProjectionStaleChange` once.
    */
   _assertProjectionFresh(nowMs) {
     const meta = this.store.getProjectionMeta();
@@ -259,21 +270,30 @@ export class PairingEngine {
       }
       return;
     }
-    if (Number.isFinite(meta.expires_at) && nowMs >= meta.expires_at) {
-      throw new ProtocolError(
-        503,
-        'projection_stale',
-        'Device roster projection has expired; failing closed until refreshed',
-      );
-    }
-    if (
+    const expired = Number.isFinite(meta.expires_at) && nowMs >= meta.expires_at;
+    const aged =
       this.config.projectionMaxAgeMs !== null &&
-      (!Number.isFinite(meta.updated_at) || nowMs - meta.updated_at >= this.config.projectionMaxAgeMs)
-    ) {
+      (!Number.isFinite(meta.updated_at) || nowMs - meta.updated_at >= this.config.projectionMaxAgeMs);
+    const stale = expired || aged;
+    if (this.onProjectionStaleChange && stale !== this._projectionWasStale) {
+      this._projectionWasStale = stale;
+      try {
+        this.onProjectionStaleChange({
+          stale,
+          version: meta.version,
+          updated_at: meta.updated_at,
+          expires_at: meta.expires_at,
+          now: nowMs,
+        });
+      } catch {}
+    }
+    if (this.config.failClosedOnStaleProjection && stale) {
       throw new ProtocolError(
         503,
         'projection_stale',
-        'Device roster projection is stale; failing closed until refreshed',
+        expired
+          ? 'Device roster projection has expired; failing closed until refreshed'
+          : 'Device roster projection is stale; failing closed until refreshed',
       );
     }
   }

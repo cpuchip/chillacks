@@ -511,7 +511,8 @@ try {
       await hub.stop();
     }
 
-    // F7: Restart hub on same hDir with OLDER devices.json v1 -> MUST refuse v1 rollback (503)!
+    // F7: Restart hub on same hDir with OLDER devices.json v1 (where alice was active) ->
+    // MUST refuse v1 rollback, restore re-verified v3 from pairing-state.json, and keep revoked alice refused (403)!
     writeAtomicJson(devicesPath, envV1);
     const hubRestartPort = await freePort();
     const hub2 = spawnHub({
@@ -530,9 +531,10 @@ try {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ device_id: "dev_alice" }),
       });
-      check("F7: anti-rollback persists across hub restart (older v1 rejected, fails closed 503)",
-        rAfterRestart.status === 503,
-        `got ${rAfterRestart.status}`);
+      const jAfterRestart = await rAfterRestart.json();
+      check("F7: anti-rollback persists across hub restart (older v1 rejected, restored v3 keeps alice revoked 403)",
+        rAfterRestart.status === 403 && jAfterRestart.error === "device_revoked",
+        `got ${rAfterRestart.status} ${jAfterRestart.error}`);
     } finally {
       await hub2.stop();
     }
