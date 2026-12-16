@@ -959,13 +959,47 @@ async function runCli(argv) {
     return;
   }
 
-  console.error("usage: seat-auth.mjs keygen | vouch | verify [options]");
+  if (cmd === "auth-header") {
+    const hub = argValue(argv, "--hub", process.env.CHILLACKS_HUB || "http://127.0.0.1:8790");
+    const seat = argValue(argv, "--seat", process.env.CHILLACKS_AGENT || "");
+    const keyPath = argValue(argv, "--key", process.env.CHILLACKS_KEY_FILE || "");
+    const archiveDir = argValue(argv, "--archive", process.env.CHILLACKS_ARCHIVE || "");
+    const tokensPath = argValue(argv, "--tokens", process.env.CHILLACKS_TOKENS || "");
+    const tokenFile = argValue(argv, "--token-file", process.env.CHILLACKS_TOKEN_FILE || "");
+    const deviceId = argValue(argv, "--device", argValue(argv, "--device-id", process.env.CHILLACKS_DEVICE_ID || ""));
+    if (!seat) {
+      console.error("usage: seat-auth.mjs auth-header --seat <name> [--hub <url>] [--key <path>] [--archive <dir>] [--tokens <path>] [--token-file <path>]");
+      process.exit(2);
+    }
+    const auth = createChillacksClientAuth({
+      hub,
+      seat,
+      keyFile: keyPath || null,
+      archiveDir: archiveDir || undefined,
+      tokensFile: tokensPath || null,
+      tokenFile: tokenFile || null,
+      deviceId: deviceId || null,
+      log: (m) => console.error(m),
+    });
+    const headers = await auth.getHeaders();
+    const actualMode = headers.authorization ? "pairing" : headers["x-chillacks-token"] ? "legacy" : "none";
+    const expiresAt = actualMode === "pairing" ? (auth.client?.getSessionState()?.expiresAt || null) : null;
+    // Printed strictly to stdout for a parent bridge to capture in memory; never logged by seat-auth.
+    console.log(JSON.stringify({ mode: actualMode, headers, expires_at: expiresAt }));
+    return;
+  }
+
+  console.error("usage: seat-auth.mjs keygen | vouch | verify | auth-header [options]");
   process.exit(2);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   runCli(process.argv.slice(2)).catch((err) => {
+    if (err instanceof SeatKeyRefusedError) {
+      console.error(`[seat-auth] key refused (${err.code}): ${err.message}`);
+      process.exit(5);
+    }
     console.error(`[seat-auth] ${err?.message || err}`);
     process.exit(1);
   });
