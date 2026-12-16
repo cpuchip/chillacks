@@ -77,6 +77,14 @@ function Start-Hub {
       Write-Host 'shared token found: binding 0.0.0.0 (mesh, token on)' -ForegroundColor Cyan
     }
   }
+  # Device pairing: when this box holds the roster's public key and the caller named none,
+  # read the signed device list too, so a restart from ANY path keeps paired seats signed in.
+  # Legacy tokens stay accepted beside it unless CHILLACKS_LEGACY_TOKENS=0.
+  $RosterKey = Join-Path $env:USERPROFILE '.stewards\keys\roster-projector.pem.pub'
+  if (-not $env:CHILLACKS_ROSTER_PUBKEY -and -not $env:CHILLACKS_ROSTER_PUBKEY_FILE -and (Test-Path $RosterKey)) {
+    $env:CHILLACKS_ROSTER_PUBKEY_FILE = $RosterKey
+    Write-Host 'roster key found: device pairing on' -ForegroundColor Cyan
+  }
   Start-Process node -ArgumentList 'hub.mjs' `
     -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -RedirectStandardError $LogFile
 
