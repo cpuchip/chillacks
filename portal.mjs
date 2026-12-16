@@ -572,7 +572,8 @@ const ROOM_PAGE = /* html */ `<!doctype html>
   #err{font-size:12px;color:var(--bad)}
   select,input,textarea,button{background:var(--bg);color:var(--ink);border:1px solid var(--line);
         border-radius:6px;font:inherit;padding:6px 8px}
-  textarea{flex:1;resize:none;height:38px}
+  textarea{flex:1;resize:none;height:38px;max-height:min(160px,35dvh)}
+  .compose button{align-self:flex-end;height:38px}
   button{cursor:pointer}
   button.warm{border-color:var(--warm);color:var(--warm)}
   :focus-visible{outline:2px solid var(--warm);outline-offset:1px}
@@ -607,7 +608,7 @@ const ROOM_PAGE = /* html */ `<!doctype html>
     <footer>
       <div id="who"></div>
       <div class="compose">
-        <textarea id="text" aria-label="message" placeholder="message... (Enter sends, Shift+Enter newline)"></textarea>
+        <textarea id="text" aria-label="message" placeholder="message... (Shift+Enter sends)" rows="1"></textarea>
         <button class="warm" id="send">send</button>
       </div>
       <div id="err" role="status"></div>
@@ -795,6 +796,12 @@ function renderWho(){
   $("#send").disabled=Boolean(t.over);
 }
 
+// The message box grows with its lines, up to its max-height, and shrinks back after a send.
+function growText(){
+  const t=$("#text"); t.style.height="";
+  if(t.scrollHeight>t.clientHeight)t.style.height=t.scrollHeight+t.offsetHeight-t.clientHeight+"px";
+}
+
 function setDrawer(open){
   $("#side").classList.toggle("open",open);
   $("#drawer").setAttribute("aria-expanded",String(open));
@@ -882,7 +889,7 @@ async function send(){
   if(r.status===401){location.reload();return;}
   let j={}; try{j=await r.json();}catch(e){}
   if(!r.ok){$("#err").textContent="not sent: "+(j.error||("status "+r.status));return;}
-  $("#text").value="";
+  $("#text").value=""; growText();
   if(t.join){
     const nk=convKey({from:ME,to:t.body.to,group:j.group});
     backMap[nk]=from; LS.set("back",backMap);
@@ -890,7 +897,9 @@ async function send(){
   }
 }
 $("#send").onclick=send;
-$("#text").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}});
+// Enter is a new line and Shift+Enter sends: a phone keyboard has no Shift+Enter, so there the send button sends.
+$("#text").addEventListener("keydown",e=>{if(e.key==="Enter"&&e.shiftKey&&!e.isComposing){e.preventDefault();send();}});
+$("#text").addEventListener("input",growText);
 $("#gjoin").onclick=async()=>{const c=$("#gname").value.trim();if(!c)return;await channelAction("join",c);$("#gname").value="";};
 $("#drawer").onclick=()=>setDrawer(!$("#side").classList.contains("open"));
 // On a phone, a tap anywhere outside the open drawer closes it. #scrim covers the messages, so that tap does nothing else.
