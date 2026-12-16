@@ -15,7 +15,9 @@
  *    NEVER falls back to the legacy token.
  * 6. Explicit emergency-restore (higher overlay version removing the device) unlocks it.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -215,6 +217,7 @@ try {
       CHILLACKS_DEVICES: devicesPath,
       CHILLACKS_REVOKED_OVERLAY: overlayPath,
       CHILLACKS_LEGACY_TOKENS: "1",
+      CHILLACKS_PING_MS: "200",
     },
   });
   await hub1.ready;
@@ -254,12 +257,52 @@ try {
       sseClosed = true;
     })();
 
+    // 0) Issue a /ws-ticket for alice JUST BEFORE the emergency revoke (F4 slip-through scenario!)
+    const wsTicketRes = await aliceClient.fetchWithAuth("/ws-ticket", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    const wsTicket = await wsTicketRes.json();
+
     // 1) Write signed emergency revocation overlay v1 (NO DB involved!) -> open SSE stream drops immediately!
     writeAtomicJson(overlayPath, ovV1);
     const dropped = await waitUntil(() => sseClosed, 3000);
     await drain;
     sseAbort.abort();
     check("1) emergency revoke overlay drops open SSE stream immediately without DB", dropped);
+
+    // 1d) F4: connect /ws using the ws-ticket issued just before the revoke -> ping (isPairedDeviceStillValid) MUST drop it!
+    const slippedWs = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1",
+        port: port1,
+        path: "/ws?agent=alice&box=testbox&client=slipped-ws",
+        headers: {
+          connection: "Upgrade",
+          upgrade: "websocket",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": crypto.randomBytes(16).toString("base64"),
+          "sec-websocket-protocol": wsTicket.subprotocols.join(", "),
+        },
+      });
+      req.on("upgrade", (res, socket) => {
+        let closed = false;
+        socket.on("close", () => { closed = true; });
+        socket.on("end", () => { closed = true; });
+        socket.on("error", () => { closed = true; });
+        resolve({ status: res.statusCode, get closed() { return closed; }, close: () => { try { socket.destroy(); } catch {} } });
+      });
+      req.on("response", (res) => {
+        res.resume();
+        resolve({ status: res.statusCode, closed: true, close: () => {} });
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    const wsCaughtByPing = await waitUntil(() => slippedWs.closed, 2000);
+    slippedWs.close();
+    check("1d) F4: ws-ticket issued just before revoke is caught and dropped by ping (isPairedDeviceStillValid checks overlay)", wsCaughtByPing);
 
     const rCached = await fetch(`${base1}/roster`, { headers: { authorization: `Bearer ${tokAlice}` } });
     check("1b) emergency revoked seat's cached Bearer token is immediately rejected (401)", rCached.status === 401);

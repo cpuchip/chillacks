@@ -431,7 +431,7 @@ const PAIRING_STATE_FILE =
     : RAW_PAIRING_STATE || path.join(ARCHIVE_DIR, "pairing-state.json");
 const LEGACY_TOKENS_ENABLED = process.env.CHILLACKS_LEGACY_TOKENS !== "0";
 // Every open stream is pinged, and a paired device re-checked, this often.
-const STREAM_PING_MS = Number(process.env.CHILLACKS_PING_MS || 25_000);
+const STREAM_PING_MS = Math.max(100, Number(process.env.CHILLACKS_PING_MS) || 25_000);
 const PROJECTION_MAX_AGE_MS = Number(process.env.CHILLACKS_PROJECTION_MAX_AGE_MS || 300_000);
 const SEAT_SESSION_TTL_MS = Number(process.env.CHILLACKS_SEAT_SESSION_TTL_MS || 900_000);
 const BROWSER_SESSION_TTL_MS = Number(process.env.CHILLACKS_BROWSER_SESSION_TTL_MS || 86_400_000);
@@ -759,6 +759,7 @@ function isPairedDeviceStillValid(deviceId) {
   if (!deviceId || !PAIRING_ENABLED) return true;
   const dev = pairingStore.getDevice(deviceId);
   if (!dev || dev.status !== "active") return false;
+  if (pairingStore.isEmergencyRevoked("chillacks", deviceId)) return false;
   if (PAIRING_PROJECTION_MODE && !pairingStore.getProjectionMeta()) return false;
   return true;
 }
