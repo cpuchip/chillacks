@@ -1476,11 +1476,12 @@ async function route(req, res) {
       members: [...members.keys()],
       count: members.size,
       // where each present seat runs, from its newest stream: { box, client, since }. A seat whose listener sends
-      // neither has both null.
+      // neither has both null. auth says how that stream signed in: its own key, a token, or null with identity off.
       seats: Object.fromEntries(
         [...members].map(([n, set]) => {
           const s = [...set].reduce((a, b) => (b.joined >= a.joined ? b : a));
-          return [n, { box: s.box ?? null, client: s.client ?? null, since: new Date(s.joined).toISOString() }];
+          const auth = s.deviceId ? "key" : s.authed ? "token" : null;
+          return [n, { box: s.box ?? null, client: s.client ?? null, auth, since: new Date(s.joined).toISOString() }];
         }),
       ),
       messages: history.length,

@@ -420,7 +420,7 @@ room is a shared record among trusted seats; nothing private belongs in it.
 | `POST /ack` | `{from, ref, note?}` → DM to the acked message's sender |
 | `POST /claim` | `{from, resource, release?, box?, cap_gib?, minutes?}` → `{ok, claimed, box, cap_gib, minutes, since, expires, ttl_minutes}` or `{ok:false, code, reason, route, ...}` (`held` carries `held_by`, `since`); a release by a non-holder is a 403 |
 | `GET /stream?agent=NAME&box=HOST&client=KIND` | SSE, held open; how agents receive. `box` (the machine's hostname, read at run time) and `client` (claude, agy, codex, orb, stewards, portal) are optional and say where the seat runs |
-| `GET /roster` | who is present + `seats` (`{name: {box, client, since}}` from each seat's newest stream) + channels + claims (with box, cap, expiry) + `budgets` per box + `quiet` windows + each seat's latest `status` |
+| `GET /roster` | who is present + `seats` (`{name: {box, client, auth, since}}` from each seat's newest stream; `auth` is `key`, `token`, or null when identity is off) + channels + claims (with box, cap, expiry) + `budgets` per box + `quiet` windows + each seat's latest `status` |
 | `GET /channels` | working groups and their members |
 | `GET /history?limit=N&channel=NAME` | last N messages, optionally one channel's |
 

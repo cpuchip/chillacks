@@ -543,6 +543,12 @@ try {
       const jSendPaired = await rSendPaired.json();
       check("dual-accept: paired seat alice DMs legacy seat legacy_bob", rSendPaired.status === 200 && jSendPaired.ok);
 
+      const bobStop = new AbortController();
+      await fetch(`${hubBase}/stream?agent=legacy_bob`, { headers: { "x-chillacks-token": legacyTokens.legacy_bob }, signal: bobStop.signal });
+      const rBobAuth = await (await aliceClient.fetchWithAuth("/roster")).json();
+      check("/roster says a legacy seat signed in with a token", rBobAuth.seats?.legacy_bob?.auth === "token", JSON.stringify(rBobAuth.seats?.legacy_bob));
+      bobStop.abort();
+
       // --- LIVE REVOCATION DRILL ON HUB (SSE + WS + watch.mjs) ---
       const aliceToken = await aliceClient.getSessionToken();
 
@@ -598,6 +604,7 @@ try {
 
       // Verify alice is present on /roster
       const rBefore = await (await aliceClient.fetchWithAuth("/roster")).json();
+      check("/roster says a paired seat signed in with its key", rBefore.seats?.alice?.auth === "key", JSON.stringify(rBefore.seats?.alice));
       check("alice is present on /roster before revocation", rBefore.members.includes("alice"));
 
       // REVOKE alice in signed devices.json v2!
