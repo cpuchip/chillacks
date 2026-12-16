@@ -576,17 +576,18 @@ const ROOM_PAGE = /* html */ `<!doctype html>
   button{cursor:pointer}
   button.warm{border-color:var(--warm);color:var(--warm)}
   :focus-visible{outline:2px solid var(--warm);outline-offset:1px}
-  #drawer{display:none}
+  #drawer,#scrim{display:none}
   @media (max-width:720px){
     #side{position:fixed;left:0;top:41px;bottom:0;width:84vw;max-width:300px;transform:translateX(-100%);
           transition:transform .18s;z-index:3;box-shadow:4px 0 18px #0008}
     #side.open{transform:none}
+    #side.open~#scrim{display:block;position:fixed;inset:41px 0 0;background:#0008;z-index:2}
     #drawer{display:inline-block}
   }
   @media (prefers-reduced-motion:reduce){#side{transition:none}}
 </style>
 <header>
-  <button class="chip" id="drawer" aria-label="conversations" aria-controls="side">&#9776;</button>
+  <button class="chip" id="drawer" aria-label="conversations" aria-controls="side" aria-expanded="false">&#9776;</button>
   <h1>CHILLACKS</h1>
   <nav><a href="/" class="on">Room</a><a href="/seats">Seats</a><a href="/sessions">Sessions</a></nav>
 </header>
@@ -599,6 +600,7 @@ const ROOM_PAGE = /* html */ `<!doctype html>
     <h2>BETWEEN AGENTS</h2><div id="agents"></div>
     <h2>CLAIMS</h2><ul id="claims"></ul>
   </nav>
+  <div id="scrim"></div>
   <section id="conv">
     <div id="chead"><div id="ctitle"></div><div id="csub"></div><div id="cextra"></div></div>
     <div id="feed" aria-live="polite"></div>
@@ -793,11 +795,16 @@ function renderWho(){
   $("#send").disabled=Boolean(t.over);
 }
 
+function setDrawer(open){
+  $("#side").classList.toggle("open",open);
+  $("#drawer").setAttribute("aria-expanded",String(open));
+}
+
 async function openConv(key){
   current=key; LS.set("open",key);
   rendered.clear(); oldestId=null; newestId=0; pending=[];
   $("#feed").replaceChildren(); $("#err").textContent="";
-  $("#side").classList.remove("open");
+  setDrawer(false);
   renderHead(); renderWho(); renderSide();
   await loadPage(false);
   if(current===key){markRead(key);renderSide();}
@@ -885,7 +892,10 @@ async function send(){
 $("#send").onclick=send;
 $("#text").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}});
 $("#gjoin").onclick=async()=>{const c=$("#gname").value.trim();if(!c)return;await channelAction("join",c);$("#gname").value="";};
-$("#drawer").onclick=()=>$("#side").classList.toggle("open");
+$("#drawer").onclick=()=>setDrawer(!$("#side").classList.contains("open"));
+// On a phone, a tap anywhere outside the open drawer closes it. #scrim covers the messages, so that tap does nothing else.
+document.addEventListener("click",e=>{if($("#side").classList.contains("open")&&!e.target.closest("#side,#drawer"))setDrawer(false);});
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("#side").classList.contains("open")){setDrawer(false);$("#drawer").focus();}});
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&current){markRead(current);renderSide();}});
 
 (async()=>{

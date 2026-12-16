@@ -286,6 +286,8 @@ try {
   let parses = true;
   try { new vm.Script(script); } catch (e) { parses = String(e); }
   check("the room page's script parses", parses === true, String(parses));
+  check("on a phone, the open drawer has a scrim and closes on a tap outside it",
+    page.includes('<div id="scrim">') && page.includes('#side.open~#scrim{display:block') && page.includes('!e.target.closest("#side,#drawer")'));
   check("the page has the sidebar sections", ["DIRECT MESSAGES", "CHANNELS", "BETWEEN AGENTS", 'id="drawer"'].every((s) => page.includes(s)));
   check("the page never writes HTML from data (no innerHTML, outerHTML, insertAdjacentHTML or document.write)",
     !/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(script));
