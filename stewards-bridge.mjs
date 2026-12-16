@@ -416,6 +416,10 @@ async function catchUp() {
   }
   for (const m of mine.sort((a, b) => a.id - b.id)) if (m.id > state.lastDm) await inboundSafe(m);
 }
+const STREAM_STABLE_MS = (() => {
+  const n = Number(process.env.CHILLACKS_STREAM_STABLE_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+})();
 let roomDelay = 1000;
 async function listen() {
   const res = await hubAuth.fetch(
@@ -424,27 +428,31 @@ async function listen() {
   );
   if (res.status === 401) hubAuth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
-  roomDelay = 1000;
+  const connectedAt = Date.now();
   log(`${SEAT} holds its stream; waking ${WAKE_TO}`);
-  await catchUp();
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf("\n\n")) !== -1) {
-      const frame = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      for (const line of frame.split("\n")) {
-        if (!line.startsWith("data: ")) continue;
-        let msg;
-        try { msg = JSON.parse(line.slice(6)); } catch { continue; }
-        if (msg && msg.to === SEAT && msg.from !== SEAT && msg.kind !== "ack") await inboundSafe(msg);
+  try {
+    await catchUp();
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        for (const line of frame.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          let msg;
+          try { msg = JSON.parse(line.slice(6)); } catch { continue; }
+          if (msg && msg.to === SEAT && msg.from !== SEAT && msg.kind !== "ack") await inboundSafe(msg);
+        }
       }
     }
+  } finally {
+    if (Date.now() - connectedAt >= STREAM_STABLE_MS) roomDelay = 1000;
   }
   throw new Error("stream ended");
 }

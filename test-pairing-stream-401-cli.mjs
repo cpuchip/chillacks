@@ -353,6 +353,155 @@ try {
       check(`${bf} opens /stream via auth.fetch (gets immediate one-shot 401 retry)`, usesAuthFetch);
     }
   }
+
+  // =========================================================================
+  // 3) Stream backoff resets ONLY after staying up CHILLACKS_STREAM_STABLE_MS (default 30s)
+  // =========================================================================
+  console.log("\n--- 3) Stream backoff reset gated on 30s stability (CHILLACKS_STREAM_STABLE_MS) ---");
+  {
+    // 3a) Two listeners with the same seat name against an evicting hub: each join evicts the other,
+    // so without a 30s stability threshold they swap places every 1s forever instead of backing off.
+    const activeBySeat = new Map();
+    let duelJoinCount = 0;
+    const duelSrv = http.createServer((req, res) => {
+      const u = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && u.pathname === "/stream") {
+        const seat = u.searchParams.get("agent") || "unnamed";
+        const prev = activeBySeat.get(seat);
+        if (prev) {
+          try { prev.end(); } catch {}
+        }
+        duelJoinCount += 1;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write(": connected\n\n");
+        activeBySeat.set(seat, res);
+        req.on("close", () => {
+          if (activeBySeat.get(seat) === res) activeBySeat.delete(seat);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => duelSrv.listen(0, "127.0.0.1", r));
+    const hubUrl = `http://127.0.0.1:${duelSrv.address().port}`;
+
+    const spawnDuelListener = (tag) => {
+      const p = spawn(process.execPath, [WATCH_BIN, "--deliver", "stdout"], {
+        cwd: HERE,
+        env: {
+          ...process.env,
+          CHILLACKS_AGENT: "duel-seat",
+          CHILLACKS_HUB: hubUrl,
+          CHILLACKS_ARCHIVE: path.join(TMP, `duel-${tag}`),
+          CHILLACKS_TOKEN: "duel-secret-tok",
+          CHILLACKS_TOKEN_FILE: "",
+          CHILLACKS_TOKENS: path.join(TMP, "no-tokens.json"),
+          CHILLACKS_KEY_FILE: "",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      let logs = "";
+      p.stderr.on("data", (d) => { logs += d.toString("utf8"); });
+      return { proc: p, getLogs: () => logs };
+    };
+
+    const l1 = spawnDuelListener("a");
+    await waitUntil(() => duelJoinCount >= 1, 3000);
+    const l2 = spawnDuelListener("b");
+    try {
+      await new Promise((r) => setTimeout(r, 6500));
+      const allLogs = l1.getLogs() + "\n" + l2.getLogs();
+      const saw2s = allLogs.includes("retry in 2000 ms");
+      const saw4s = allLogs.includes("retry in 4000 ms");
+      check(
+        "two listeners with one seat name back off instead of swapping every 1s",
+        duelJoinCount <= 6 && saw2s && saw4s,
+        `joins=${duelJoinCount} saw2s=${saw2s} saw4s=${saw4s}`,
+      );
+    } finally {
+      for (const res of activeBySeat.values()) try { res.end(); } catch {}
+      for (const p of [l1.proc, l2.proc]) {
+        if (p.exitCode === null) {
+          p.kill();
+          await new Promise((r) => p.once("exit", r));
+        }
+      }
+      duelSrv.closeAllConnections?.();
+      await new Promise((r) => duelSrv.close(r));
+    }
+
+    // 3b) Shortened CHILLACKS_STREAM_STABLE_MS=200: short drops back off (1s->2s), stable >=200ms resets back to 1s
+    let callIdx = 0;
+    const srvStable = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url.startsWith("/stream")) {
+        callIdx += 1;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write(": connected\n\n");
+        const holdMs = callIdx <= 2 ? 30 : callIdx === 3 ? 320 : 5000;
+        setTimeout(() => { try { res.end(); } catch {} }, holdMs);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => srvStable.listen(0, "127.0.0.1", r));
+    const stablePort = srvStable.address().port;
+    const stableProc = spawn(process.execPath, [WATCH_BIN, "--deliver", "stdout"], {
+      cwd: HERE,
+      env: {
+        ...process.env,
+        CHILLACKS_AGENT: "stable-seat",
+        CHILLACKS_HUB: `http://127.0.0.1:${stablePort}`,
+        CHILLACKS_ARCHIVE: path.join(TMP, "stable-watch"),
+        CHILLACKS_TOKEN: "tok",
+        CHILLACKS_TOKEN_FILE: "",
+        CHILLACKS_TOKENS: path.join(TMP, "no-tokens.json"),
+        CHILLACKS_KEY_FILE: "",
+        CHILLACKS_STREAM_STABLE_MS: "200",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stableLogs = "";
+    stableProc.stderr.on("data", (d) => { stableLogs += d.toString("utf8"); });
+    try {
+      await waitUntil(() => callIdx >= 4, 6500);
+      const retries = [...stableLogs.matchAll(/retry in (\d+) ms/g)].map((m) => Number(m[1]));
+      // Call 1 (30ms < 200ms) -> retry in 1000 ms (delay -> 2000)
+      // Call 2 (30ms < 200ms) -> retry in 2000 ms (delay -> 4000)
+      // Call 3 (320ms >= 200ms) -> resets delay to 1000 -> retry in 1000 ms
+      check(
+        "backoff grows on short drops (1000->2000) and resets to 1000 after staying up >= CHILLACKS_STREAM_STABLE_MS",
+        retries.length >= 3 && retries[0] === 1000 && retries[1] === 2000 && retries[2] === 1000,
+        `retries=[${retries.join(",")}] calls=${callIdx}`,
+      );
+    } finally {
+      if (stableProc.exitCode === null) {
+        stableProc.kill();
+        await new Promise((r) => stableProc.once("exit", r));
+      }
+      srvStable.closeAllConnections?.();
+      await new Promise((r) => srvStable.close(r));
+    }
+
+    // 3c) Static check: all 7 listeners gate backoff reset on CHILLACKS_STREAM_STABLE_MS
+    const bridgeFiles = [
+      "agy-bridge.mjs",
+      "channel.mjs",
+      "codex-bridge.mjs",
+      "orb-bridge.mjs",
+      "portal.mjs",
+      "stewards-bridge.mjs",
+      "watch.mjs",
+    ];
+    for (const bf of bridgeFiles) {
+      const src = fs.readFileSync(path.join(HERE, bf), "utf8");
+      const gatesReset = src.includes("CHILLACKS_STREAM_STABLE_MS");
+      check(`${bf} gates reconnect delay reset on CHILLACKS_STREAM_STABLE_MS`, gatesReset);
+    }
+  }
 } finally {
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 }

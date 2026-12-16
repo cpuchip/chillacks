@@ -197,6 +197,10 @@ if (DELIVER === "inbox" && process.platform !== "win32") {
 }
 
 // --- the stream, retrying forever, same shape as channel.mjs --------------------
+const STREAM_STABLE_MS = (() => {
+  const n = Number(process.env.CHILLACKS_STREAM_STABLE_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+})();
 let refused = 0;
 let delay = 1000;
 async function listen() {
@@ -209,29 +213,33 @@ async function listen() {
   if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`stream ${res.status}`), { auth: true });
   if (!res.ok) throw new Error(`stream ${res.status}`);
   refused = 0;
-  delay = 1000;
+  const connectedAt = Date.now();
   log(`joined the room as this seat's listener; delivering by ${DELIVER}`);
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf("\n\n")) !== -1) {
-      const frame = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      for (const line of frame.split("\n")) {
-        if (!line.startsWith("data: ")) continue;
-        let m;
-        try { m = JSON.parse(line.slice(6)); } catch { continue; }
-        // The hub sends a seat its own words only when asked (the selftest's
-        // echo), so they are delivered: that is how a seat proves its ear works.
-        if (m.kind === "ack") continue; // acks never wake a seat
-        deliver(m);
+  try {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        for (const line of frame.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          let m;
+          try { m = JSON.parse(line.slice(6)); } catch { continue; }
+          // The hub sends a seat its own words only when asked (the selftest's
+          // echo), so they are delivered: that is how a seat proves its ear works.
+          if (m.kind === "ack") continue; // acks never wake a seat
+          deliver(m);
+        }
       }
     }
+  } finally {
+    if (Date.now() - connectedAt >= STREAM_STABLE_MS) delay = 1000;
   }
   throw new Error("stream ended");
 }

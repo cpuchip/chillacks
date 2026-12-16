@@ -210,6 +210,10 @@ function render(msg) {
 }
 
 // --- the stream, retrying forever, same shape as channel.mjs -----------------
+const STREAM_STABLE_MS = (() => {
+  const n = Number(process.env.CHILLACKS_STREAM_STABLE_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+})();
 let delay = 1000;
 async function listen(thread) {
   const res = await auth.fetch(
@@ -218,28 +222,32 @@ async function listen(thread) {
   );
   if (res.status === 401) auth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
-  delay = 1000;
+  const connectedAt = Date.now();
   console.error(`[codex-bridge] ${SEAT} joined the room as its listener; forwarding to thread ${thread}`);
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf("\n\n")) !== -1) {
-      const frame = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      for (const line of frame.split("\n")) {
-        if (!line.startsWith("data: ")) continue;
-        let msg;
-        try { msg = JSON.parse(line.slice(6)); } catch { continue; }
-        if (msg.from === SEAT) continue; // our own words, echoed
-        if (msg.kind === "ack") continue; // acks never wake a seat
-        enqueue(thread, render(msg));
+  try {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        for (const line of frame.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          let msg;
+          try { msg = JSON.parse(line.slice(6)); } catch { continue; }
+          if (msg.from === SEAT) continue; // our own words, echoed
+          if (msg.kind === "ack") continue; // acks never wake a seat
+          enqueue(thread, render(msg));
+        }
       }
     }
+  } finally {
+    if (Date.now() - connectedAt >= STREAM_STABLE_MS) delay = 1000;
   }
   throw new Error("stream ended");
 }

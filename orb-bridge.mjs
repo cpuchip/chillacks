@@ -359,6 +359,10 @@ function main() {
   setInterval(() => writeState(), BEAT_MS).unref();
 
   // --- the stream, retrying forever, same shape as channel.mjs and agy-bridge.mjs --------
+  const STREAM_STABLE_MS = (() => {
+    const n = Number(process.env.CHILLACKS_STREAM_STABLE_MS);
+    return Number.isFinite(n) && n > 0 ? n : 30_000;
+  })();
   let refused = 0;
   let delay = 1000;
   async function listen() {
@@ -370,28 +374,32 @@ function main() {
     if (res.status === 401 || res.status === 403) throw Object.assign(new Error(`stream ${res.status}`), { auth: true });
     if (!res.ok) throw new Error(`stream ${res.status}`);
     refused = 0;
-    delay = 1000;
+    const connectedAt = Date.now();
     log("joined the room as this seat's listener");
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n\n")) !== -1) {
-        const frame = buf.slice(0, i);
-        buf = buf.slice(i + 2);
-        for (const line of frame.split("\n")) {
-          if (!line.startsWith("data: ")) continue;
-          let m;
-          try { m = JSON.parse(line.slice(6)); } catch { continue; }
-          if (m.kind === "ack") continue; // acks never wake a seat
-          runner.enqueue(render(m, SEAT), `chillacks-${m.id}`, { id: m.id, from: m.from, to: m.to || null, channel: m.channel || null, ts: m.ts || null });
-          log(`queued #${m.id} from ${m.from} (${runner.queueLength} waiting${runner.busy ? ", a turn is running" : ""})`);
+    try {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          for (const line of frame.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            let m;
+            try { m = JSON.parse(line.slice(6)); } catch { continue; }
+            if (m.kind === "ack") continue; // acks never wake a seat
+            runner.enqueue(render(m, SEAT), `chillacks-${m.id}`, { id: m.id, from: m.from, to: m.to || null, channel: m.channel || null, ts: m.ts || null });
+            log(`queued #${m.id} from ${m.from} (${runner.queueLength} waiting${runner.busy ? ", a turn is running" : ""})`);
+          }
         }
       }
+    } finally {
+      if (Date.now() - connectedAt >= STREAM_STABLE_MS) delay = 1000;
     }
     throw new Error("stream ended");
   }

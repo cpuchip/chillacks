@@ -1136,6 +1136,10 @@ export function createPortalServer({
   setPublicUrl(currentPublicUrl);
 
   // --- presence loop (optional; disabled in unit tests) ---
+  const STREAM_STABLE_MS = (() => {
+    const n = Number(process.env.CHILLACKS_STREAM_STABLE_MS);
+    return Number.isFinite(n) && n > 0 ? n : 30_000;
+  })();
   let stopped = false;
   let presenceAbort = null;
   async function presenceLoop() {
@@ -1154,11 +1158,15 @@ export function createPortalServer({
         if (res.status === 401) hubAuth.invalidate();
         if (!res.ok) throw new Error(`stream ${res.status}`);
         log(`[portal] present in the room as ${me}`);
-        backoff = 1000;
-        const reader = res.body.getReader();
-        for (;;) {
-          const { done } = await reader.read();
-          if (done || stopped) break;
+        const connectedAt = Date.now();
+        try {
+          const reader = res.body.getReader();
+          for (;;) {
+            const { done } = await reader.read();
+            if (done || stopped) break;
+          }
+        } finally {
+          if (Date.now() - connectedAt >= STREAM_STABLE_MS) backoff = 1000;
         }
         if (!stopped) throw new Error("stream closed");
       } catch {

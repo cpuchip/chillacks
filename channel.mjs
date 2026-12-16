@@ -584,7 +584,11 @@ if (LURKER) {
 }
 
 // --- inbound: SSE from the hub, retrying forever --------------------------
-async function listen(onConnected) {
+function streamStableMs() {
+  const n = Number(process.env.CHILLACKS_STREAM_STABLE_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+}
+async function listen(onStable) {
   const res = await auth.fetch(
     `${HUB}/stream?agent=${encodeURIComponent(ME)}&box=${encodeURIComponent(os.hostname())}&client=claude`,
     {
@@ -594,52 +598,56 @@ async function listen(onConnected) {
   );
   if (res.status === 401) auth.invalidate();
   if (!res.ok) throw new Error(`stream ${res.status}`);
-  if (typeof onConnected === "function") onConnected();
+  const connectedAt = Date.now();
   console.error(`[chillacks] ${ME} joined the room`);
 
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf("\n\n")) !== -1) {
-      const frame = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      for (const line of frame.split("\n")) {
-        if (!line.startsWith("data: ")) continue; // ": ping" / ": connected"
-        let msg;
-        try {
-          msg = JSON.parse(line.slice(6));
-        } catch {
-          continue;
-        }
-        if (process.env.CHILLACKS_BREAK) continue; // inverse-hypothesis switch
-        await mcp.notification({
-          method: "notifications/claude/channel",
-          params: {
-            content: msg.text,
-            // meta keys must be identifiers — letters, digits, underscore.
-            meta: {
-              from: msg.from,
-              scope: msg.to
-                ? msg.kind === "ack"
-                  ? "ack"
-                  : "direct"
-                : msg.channel
-                  ? `#${msg.channel}`
-                  : "room",
-              msg_id: String(msg.id),
-              ...(msg.ref ? { ref: String(msg.ref) } : {}),
-              // a group DM: every seat in it, comma-separated, so a reply can go to all of them
-              ...(Array.isArray(msg.group) && msg.group.length ? { group: msg.group.join(",") } : {}),
+  try {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        for (const line of frame.split("\n")) {
+          if (!line.startsWith("data: ")) continue; // ": ping" / ": connected"
+          let msg;
+          try {
+            msg = JSON.parse(line.slice(6));
+          } catch {
+            continue;
+          }
+          if (process.env.CHILLACKS_BREAK) continue; // inverse-hypothesis switch
+          await mcp.notification({
+            method: "notifications/claude/channel",
+            params: {
+              content: msg.text,
+              // meta keys must be identifiers — letters, digits, underscore.
+              meta: {
+                from: msg.from,
+                scope: msg.to
+                  ? msg.kind === "ack"
+                    ? "ack"
+                    : "direct"
+                  : msg.channel
+                    ? `#${msg.channel}`
+                    : "room",
+                msg_id: String(msg.id),
+                ...(msg.ref ? { ref: String(msg.ref) } : {}),
+                // a group DM: every seat in it, comma-separated, so a reply can go to all of them
+                ...(Array.isArray(msg.group) && msg.group.length ? { group: msg.group.join(",") } : {}),
+              },
             },
-          },
-        });
+          });
+        }
       }
     }
+  } finally {
+    if (Date.now() - connectedAt >= streamStableMs() && typeof onStable === "function") onStable();
   }
   throw new Error("stream closed");
 }
