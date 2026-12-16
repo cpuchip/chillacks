@@ -426,6 +426,8 @@ const PAIRING_STATE_FILE =
     ? ""
     : RAW_PAIRING_STATE || path.join(ARCHIVE_DIR, "pairing-state.json");
 const LEGACY_TOKENS_ENABLED = process.env.CHILLACKS_LEGACY_TOKENS !== "0";
+// Every open stream is pinged, and a paired device re-checked, this often.
+const STREAM_PING_MS = Number(process.env.CHILLACKS_PING_MS || 25_000);
 const PROJECTION_MAX_AGE_MS = Number(process.env.CHILLACKS_PROJECTION_MAX_AGE_MS || 300_000);
 const SEAT_SESSION_TTL_MS = Number(process.env.CHILLACKS_SEAT_SESSION_TTL_MS || 900_000);
 const BROWSER_SESSION_TTL_MS = Number(process.env.CHILLACKS_BROWSER_SESSION_TTL_MS || 86_400_000);
@@ -707,15 +709,12 @@ function identifyWithMeta(req) {
   return null;
 }
 
-/** Checks whether a paired device stream is still active and its projection fresh. */
+/** Whether a paired device's open stream may stay up. The age of the signed list is no reason to drop it. */
 function isPairedDeviceStillValid(deviceId) {
   if (!deviceId || !PAIRING_ENABLED) return true;
   const dev = pairingStore.getDevice(deviceId);
   if (!dev || dev.status !== "active") return false;
-  if (PAIRING_PROJECTION_MODE) {
-    const meta = pairingStore.getProjectionMeta();
-    if (!meta || Date.now() >= meta.expires_at) return false;
-  }
+  if (PAIRING_PROJECTION_MODE && !pairingStore.getProjectionMeta()) return false;
   return true;
 }
 
@@ -1168,7 +1167,7 @@ async function route(req, res) {
         return;
       }
       try { res.write(": ping\n\n"); } catch {}
-    }, 25_000);
+    }, STREAM_PING_MS);
     req.on("close", () => {
       clearInterval(ping);
       dropStream(name, m);
@@ -1578,7 +1577,7 @@ function upgradeRoute(req, socket, head) {
       return;
     }
     try { socket.write(WS_PING); } catch {}
-  }, 25_000);
+  }, STREAM_PING_MS);
   const state = { buf: Buffer.alloc(0) };
   socket.on("data", (chunk) => { if (wsConsume(state, chunk, socket)) end(); });
   const bye = () => {

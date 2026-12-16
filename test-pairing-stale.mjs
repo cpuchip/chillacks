@@ -359,6 +359,7 @@ try {
         CHILLACKS_ROSTER_PUBKEY_FILE: rosterPubFile,
         CHILLACKS_DEVICES: devicesPath,
         CHILLACKS_LEGACY_TOKENS: "0",
+        CHILLACKS_PING_MS: "300", // the ping re-checks the device, so it must fire while the list is stale
       },
     });
     await hub.ready;
