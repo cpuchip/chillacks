@@ -266,6 +266,15 @@ try {
 
   // --- 1 & 2) POST /react reaches portal via archive, NEVER reaches any seat stream ---
   console.log("\n--- 1) Hub POST /react & stream isolation ---");
+  // First with no quiet window, where a pushed message would arrive at once: alice wrote the message bob reacts to,
+  // so she is the seat a push would go to. The reaction is taken back so the checks below start clean.
+  await postHub("bob", "/react", { ref: m1.id, emoji: "🎉" });
+  await postHub("bob", "/react", { ref: m1.id, emoji: "🎉", remove: true });
+  const plain = (await postHub("bob", "/send", { text: "after the reaction" })).body;
+  await waitUntil(() => aliceStream.events.some((e) => e.id === plain.id), 3000);
+  check("a reaction is not pushed to the seat whose message it is on (no quiet window)",
+    aliceStream.events.some((e) => e.id === plain.id) && !aliceStream.events.some((e) => e.kind === "react"),
+    `alice=${JSON.stringify(aliceStream.events.filter((e) => e.kind === "react"))}`);
   // Turn on a quiet window for alice to prove reactions NEVER enter quiet windows, digests, or wakes.jsonl
   await postHub("alice", "/quiet", { seconds: 1 });
   const wakesFile = path.join(DIR, "wakes.jsonl");

@@ -841,6 +841,7 @@ function togglePicker(msgDiv,focusFirst){
     else if(e.key==="Escape"){e.preventDefault();e.stopPropagation();closePicker(true);}
   });
   msgDiv.append(bar);
+  bar.scrollIntoView({block:"nearest"}); // on the newest message it would open below the visible part
   if(focusFirst&&btns.length) btns[0].focus();
 }
 function renderReactsFor(ref){
@@ -849,6 +850,7 @@ function renderReactsFor(ref){
   const msgDiv=box.closest(".msg");
   const reactable=Boolean(msgDiv&&msgDiv.dataset.reactable==="1");
   const byEm=reactionsByRef.get(Number(ref));
+  const feed=$("#feed"), atBottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
   box.replaceChildren();
   if(!byEm||!byEm.size) return;
   for(const em of REACT_EMOJIS){
@@ -864,9 +866,9 @@ function renderReactsFor(ref){
     b.setAttribute("aria-label",who+(mine?" (tap to remove)":""));
     b.setAttribute("aria-pressed",String(mine));
     let lpTimer=null, lpFired=false, sx=0, sy=0;
-    b.addEventListener("mouseenter",()=>showTip(b,who));
-    b.addEventListener("mouseleave",()=>{if(tipTarget===b)hideTip();});
-    b.addEventListener("focus",()=>showTip(b,who));
+    b.addEventListener("pointerenter",e=>{if(e.pointerType==="mouse")showTip(b,who);}); // on touch, a long press shows it
+    b.addEventListener("pointerleave",e=>{if(e.pointerType==="mouse"&&tipTarget===b)hideTip();});
+    b.addEventListener("focus",()=>{if(b.matches(":focus-visible"))showTip(b,who);});
     b.addEventListener("blur",()=>{if(tipTarget===b)hideTip();});
     b.addEventListener("pointerdown",e=>{
       lpFired=false; sx=e.clientX; sy=e.clientY;
@@ -890,6 +892,7 @@ function renderReactsFor(ref){
     };
     box.append(b);
   }
+  if(atBottom) feed.scrollTop=feed.scrollHeight; // a badge under the newest message stays in view
 }
 function msgRow(m){
   if(!m||m.kind==="react"||ackReactionEmoji(m)) return null;
