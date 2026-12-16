@@ -452,6 +452,110 @@ export function verifyProjectionEnvelope(
   };
 }
 
+export const REVOCATION_OVERLAY_TYPE = 'revocation-overlay';
+
+export function buildRevocationOverlayMessage({ v, type = REVOCATION_OVERLAY_TYPE, app, version, generated_at, revoked }) {
+  const payload = { v, type, app, version, generated_at, revoked };
+  return Buffer.from(`house-pairing-v1:revocation-overlay\0${canonicalJson(payload)}`, 'utf8');
+}
+
+export function signRevocationOverlayEnvelope(
+  { v = PROTOCOL_VERSION, app, version, generated_at, revoked },
+  privateKeyPem,
+) {
+  if (v !== PROTOCOL_VERSION) {
+    throw new ValidationError('unsupported_version', `Unsupported overlay version: ${v}`);
+  }
+  if (typeof app !== 'string' || !APP_RE.test(app)) {
+    throw new ValidationError('invalid_app', 'Overlay app must be a valid app identifier');
+  }
+  if (!Number.isInteger(version) || version < 1) {
+    throw new ValidationError('invalid_overlay', 'Overlay version must be a positive integer');
+  }
+  if (typeof generated_at !== 'number' || !Number.isFinite(generated_at)) {
+    throw new ValidationError('invalid_overlay', 'Overlay requires numeric generated_at');
+  }
+  if (!Array.isArray(revoked)) {
+    throw new ValidationError('invalid_overlay', 'Overlay revoked list must be an array');
+  }
+  const normalizedRevoked = revoked
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object' || typeof entry.device_id !== 'string' || !entry.device_id.trim()) {
+        throw new ValidationError('invalid_overlay', 'Each revoked overlay entry requires device_id');
+      }
+      return {
+        device_id: entry.device_id.trim(),
+        ...(entry.device_name ? { device_name: String(entry.device_name) } : {}),
+        revoked_at: Number.isFinite(entry.revoked_at) ? entry.revoked_at : generated_at,
+        ...(entry.reason ? { reason: String(entry.reason) } : {}),
+      };
+    })
+    .sort((a, b) => a.device_id.localeCompare(b.device_id));
+  const body = {
+    v,
+    type: REVOCATION_OVERLAY_TYPE,
+    app,
+    version,
+    generated_at,
+    revoked: normalizedRevoked,
+  };
+  const signature = signBytes('ed25519', privateKeyPem, buildRevocationOverlayMessage(body));
+  return { ...body, signature };
+}
+
+export function verifyRevocationOverlayEnvelope(
+  envelope,
+  rosterPubkeyB64Url,
+  { expectedApp = null } = {},
+) {
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+    throw new ValidationError('invalid_overlay', 'Revocation overlay envelope must be an object', 503);
+  }
+  if (envelope.v !== PROTOCOL_VERSION) {
+    throw new ValidationError('invalid_overlay', `Unsupported overlay version: ${envelope.v}`, 503);
+  }
+  if (envelope.type !== REVOCATION_OVERLAY_TYPE) {
+    throw new ValidationError(
+      'invalid_overlay',
+      `Revocation overlay type must be "${REVOCATION_OVERLAY_TYPE}"`,
+      503,
+    );
+  }
+  if (expectedApp && envelope.app !== expectedApp) {
+    throw new ValidationError(
+      'overlay_app_mismatch',
+      `Overlay app "${envelope.app}" does not match expected app "${expectedApp}"`,
+      503,
+    );
+  }
+  if (
+    typeof envelope.generated_at !== 'number' ||
+    !Number.isInteger(envelope.version) ||
+    envelope.version < 1 ||
+    !Array.isArray(envelope.revoked) ||
+    typeof envelope.signature !== 'string'
+  ) {
+    throw new ValidationError('invalid_overlay', 'Revocation overlay is missing required fields', 503);
+  }
+  const msg = buildRevocationOverlayMessage(envelope);
+  const ok = verifyBytes('ed25519', rosterPubkeyB64Url, msg, envelope.signature);
+  if (!ok) {
+    throw new ValidationError(
+      'overlay_invalid_signature',
+      'Revocation overlay signature failed verification',
+      503,
+    );
+  }
+  return {
+    v: envelope.v,
+    type: envelope.type,
+    app: envelope.app,
+    version: envelope.version,
+    generated_at: envelope.generated_at,
+    revoked: envelope.revoked,
+  };
+}
+
 export function constantTimeEqualText(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const ha = crypto.createHash('sha256').update(a, 'utf8').digest();

@@ -28,6 +28,8 @@ import {
   resolveRosterPublicKey,
   loadOrRestoreProjectionFile,
   watchSignedProjectionFile,
+  loadOrRestoreRevocationOverlayFile,
+  watchSignedRevocationOverlayFile,
 } from "./pairing/projection.mjs";
 
 const HOST = process.env.CHILLACKS_HOST || "127.0.0.1";
@@ -420,6 +422,8 @@ function claimText(r) {
 // client's claimed `from` is ignored entirely.
 const TOKENS_FILE = process.env.CHILLACKS_TOKENS || path.join(ARCHIVE_DIR, "tokens.json");
 const DEVICES_FILE = process.env.CHILLACKS_DEVICES || path.join(ARCHIVE_DIR, "devices.json");
+const REVOKED_OVERLAY_FILE =
+  process.env.CHILLACKS_REVOKED_OVERLAY || path.join(path.dirname(DEVICES_FILE), "revoked-override.json");
 const RAW_PAIRING_STATE = process.env.CHILLACKS_PAIRING_STATE;
 const PAIRING_STATE_FILE =
   RAW_PAIRING_STATE === "memory" || RAW_PAIRING_STATE === "off"
@@ -611,6 +615,47 @@ if (PAIRING_ENABLED) {
         } else {
           console.error(`[chillacks] devices.json recovered (v${version})`);
         }
+      },
+    });
+
+    const initOverlay = loadOrRestoreRevocationOverlayFile({
+      store: pairingStore,
+      filePath: REVOKED_OVERLAY_FILE,
+      rosterPubkey: ROSTER_PUBKEY,
+      expectedApp: "chillacks",
+    });
+    if (initOverlay.ok && !initOverlay.absent && !initOverlay.restored) {
+      console.error(
+        `[chillacks] revoked-override.json loaded (v${initOverlay.version}, ${initOverlay.count} revoked)`,
+      );
+    } else if (initOverlay.ok && initOverlay.restored) {
+      console.error(
+        `[chillacks] ! revoked-override.json unavailable at startup (${initOverlay.fallbackCode}: ${initOverlay.fallbackMessage}); keeping re-verified last good overlay (v${initOverlay.version}, ${initOverlay.count} revoked)`,
+      );
+    } else if (!initOverlay.ok) {
+      console.error(
+        `[chillacks] ! revoked-override.json refused at startup (${initOverlay.code}): ${initOverlay.message}`,
+      );
+    }
+    watchSignedRevocationOverlayFile({
+      store: pairingStore,
+      filePath: REVOKED_OVERLAY_FILE,
+      rosterPubkey: ROSTER_PUBKEY,
+      expectedApp: "chillacks",
+      debounceMs: 80,
+      pollMs: 1000,
+      onReload(res) {
+        for (const devId of res.newlyRevokedIds) dropDeviceStreams(devId);
+        if (res.changed || res.newlyRevokedIds.length > 0 || res.restoredIds.length > 0) {
+          console.error(
+            `[chillacks] revoked-override.json reloaded (v${res.version}, ${res.count} revoked, newly_revoked=${res.newlyRevokedIds.length}, restored=${res.restoredIds.length})`,
+          );
+        }
+      },
+      onError(err) {
+        console.error(
+          `[chillacks] ! revoked-override.json reload refused (${err.code}): ${err.message} (keeping last good overlay)`,
+        );
       },
     });
   }

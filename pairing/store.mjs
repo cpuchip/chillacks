@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ValidationError, verifyProjectionEnvelope } from './crypto.mjs';
+import { ValidationError, verifyProjectionEnvelope, verifyRevocationOverlayEnvelope } from './crypto.mjs';
 
 function makeAppRetiredKey(app, pubkey) {
   return `${app}\0${pubkey}`;
@@ -52,6 +52,12 @@ export class PairingStore {
     this.projectionVersions = new Map();
     /** @type {Map<string, object>} app -> last valid signed projection envelope (for cold-start fallback, re-verified on load) */
     this.lastSignedProjections = new Map();
+    /** @type {Map<string, number>} app -> highest accepted signed revocation overlay version (anti-rollback) */
+    this.revocationOverlayVersions = new Map();
+    /** @type {Map<string, object>} app -> last valid signed revocation overlay envelope (persisted across restarts) */
+    this.lastSignedRevocationOverlays = new Map();
+    /** @type {Map<string, Map<string, object>>} app -> (device_id -> overlay revoke record); always wins over devices.json */
+    this.emergencyRevoked = new Map();
     /** @type {Map<string, object>} request_id -> pending/terminal pairing request */
     this.requests = new Map();
     /** @type {Map<string, object>} challenge_id -> single-use auth challenge */
@@ -113,6 +119,20 @@ export class PairingStore {
         for (const [appName, env] of Object.entries(raw.last_signed_projections)) {
           if (env && typeof env === 'object' && !Array.isArray(env)) {
             this.lastSignedProjections.set(appName, structuredClone(env));
+          }
+        }
+      }
+      if (raw.revocation_overlay_versions && typeof raw.revocation_overlay_versions === 'object') {
+        for (const [appName, ver] of Object.entries(raw.revocation_overlay_versions)) {
+          if (Number.isInteger(ver) && ver >= 0) {
+            this.revocationOverlayVersions.set(appName, ver);
+          }
+        }
+      }
+      if (raw.last_signed_revocation_overlays && typeof raw.last_signed_revocation_overlays === 'object') {
+        for (const [appName, env] of Object.entries(raw.last_signed_revocation_overlays)) {
+          if (env && typeof env === 'object' && !Array.isArray(env)) {
+            this.lastSignedRevocationOverlays.set(appName, structuredClone(env));
           }
         }
       }
@@ -273,6 +293,16 @@ export class PairingStore {
       }
     }
 
+    // Emergency revocation overlay always wins over devices.json: ensure no sessions
+    // or challenges survive for any device currently listed in the overlay.
+    const activeOverlay = this.emergencyRevoked.get(verified.app);
+    if (activeOverlay && activeOverlay.size > 0) {
+      for (const revokedId of activeOverlay.keys()) {
+        this.purgeSessionsForDevice(revokedId);
+        this.purgeChallengesForDevice(revokedId);
+      }
+    }
+
     this.projectionVersions.set(verified.app, verified.version);
     this.lastSignedProjections.set(verified.app, structuredClone(envelope));
     this.projection = {
@@ -293,6 +323,93 @@ export class PairingStore {
     };
   }
 
+  isEmergencyRevoked(app, deviceId) {
+    if (!app || !deviceId) return false;
+    return Boolean(this.emergencyRevoked.get(app)?.has(deviceId));
+  }
+
+  listEmergencyRevoked(app) {
+    const m = this.emergencyRevoked.get(app);
+    return m ? [...m.values()].map((e) => structuredClone(e)) : [];
+  }
+
+  /**
+   * Verifies and applies a signed emergency revocation overlay envelope.
+   * Overlay entries always win over devices.json until removed by an explicit
+   * newer signed overlay (emergency-restore). Enforces domain separation,
+   * signature verification, expectedApp, and monotonic version anti-rollback.
+   */
+  loadSignedRevocationOverlay(
+    envelope,
+    rosterPubkeyB64Url,
+    { expectedApp = null, allowVersionReset = false } = {},
+  ) {
+    const verified = verifyRevocationOverlayEnvelope(envelope, rosterPubkeyB64Url, { expectedApp });
+    const prevVersion = this.revocationOverlayVersions.get(verified.app);
+    if (!allowVersionReset && prevVersion !== undefined && verified.version < prevVersion) {
+      throw new ValidationError(
+        'overlay_version_rollback',
+        `Refusing older revocation overlay version ${verified.version} for app "${verified.app}" (current version is ${prevVersion})`,
+        503,
+      );
+    }
+
+    const prevMap = this.emergencyRevoked.get(verified.app) || new Map();
+    const nextMap = new Map();
+    for (const entry of verified.revoked) {
+      if (entry && typeof entry.device_id === 'string' && entry.device_id.trim()) {
+        const id = entry.device_id.trim();
+        nextMap.set(id, structuredClone(entry));
+      }
+    }
+
+    const newlyRevokedIds = [];
+    for (const id of nextMap.keys()) {
+      if (!prevMap.has(id)) newlyRevokedIds.push(id);
+      this.purgeSessionsForDevice(id);
+      this.purgeChallengesForDevice(id);
+    }
+    const restoredIds = [];
+    for (const id of prevMap.keys()) {
+      if (!nextMap.has(id)) restoredIds.push(id);
+    }
+    const changed = newlyRevokedIds.length > 0 || restoredIds.length > 0;
+
+    this.emergencyRevoked.set(verified.app, nextMap);
+    this.revocationOverlayVersions.set(verified.app, verified.version);
+    this.lastSignedRevocationOverlays.set(verified.app, structuredClone(envelope));
+    this._persist();
+    return {
+      app: verified.app,
+      version: verified.version,
+      count: nextMap.size,
+      newlyRevokedIds,
+      restoredIds,
+      changed,
+    };
+  }
+
+  /**
+   * Re-verifies and restores the persisted last good signed revocation overlay
+   * for `expectedApp` across restarts (or when the on-disk file is missing/tampered).
+   */
+  restoreLastSignedRevocationOverlay(rosterPubkeyB64Url, { expectedApp } = {}) {
+    const saved = expectedApp ? this.lastSignedRevocationOverlays.get(expectedApp) : null;
+    if (!saved) {
+      return { ok: false, code: 'overlay_missing', message: 'No persisted revocation overlay' };
+    }
+    try {
+      const res = this.loadSignedRevocationOverlay(saved, rosterPubkeyB64Url, { expectedApp });
+      return { ok: true, restored: true, ...res };
+    } catch (err) {
+      return {
+        ok: false,
+        code: err?.code || 'overlay_invalid',
+        message: err?.message || String(err),
+      };
+    }
+  }
+
   _persist() {
     if (!this.persistPath) return;
     const dir = path.dirname(this.persistPath);
@@ -307,6 +424,12 @@ export class PairingStore {
           : {}),
         ...(this.lastSignedProjections.size > 0
           ? { last_signed_projections: Object.fromEntries(this.lastSignedProjections.entries()) }
+          : {}),
+        ...(this.revocationOverlayVersions.size > 0
+          ? { revocation_overlay_versions: Object.fromEntries(this.revocationOverlayVersions.entries()) }
+          : {}),
+        ...(this.lastSignedRevocationOverlays.size > 0
+          ? { last_signed_revocation_overlays: Object.fromEntries(this.lastSignedRevocationOverlays.entries()) }
           : {}),
         devices: [...this.devices.values()],
         used_vouchers: [...this.usedVouchers],

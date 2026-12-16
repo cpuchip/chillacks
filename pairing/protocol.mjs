@@ -1303,7 +1303,7 @@ export class PairingEngine {
     if (!device) {
       throw new ProtocolError(401, 'unknown_device', 'Unknown device');
     }
-    if (device.status !== 'active') {
+    if (device.status !== 'active' || this.store.isEmergencyRevoked(device.app, device.device_id)) {
       throw new ProtocolError(403, 'device_revoked', 'Device has been revoked');
     }
     if (this.config.app && device.app !== this.config.app) {
@@ -1373,7 +1373,7 @@ export class PairingEngine {
     if (!device) {
       throw new ProtocolError(401, 'unknown_device', 'Unknown device');
     }
-    if (device.status !== 'active') {
+    if (device.status !== 'active' || this.store.isEmergencyRevoked(device.app, device.device_id)) {
       throw new ProtocolError(403, 'device_revoked', 'Device has been revoked');
     }
     if (this.config.app && device.app !== this.config.app) {
@@ -1461,7 +1461,7 @@ export class PairingEngine {
       throw new ProtocolError(401, 'session_expired', 'Session token has expired');
     }
     const device = this.store.getDevice(session.device_id);
-    if (!device || device.status !== 'active') {
+    if (!device || device.status !== 'active' || this.store.isEmergencyRevoked(device.app, device.device_id)) {
       this.store.deleteSession(sessionHash);
       throw new ProtocolError(403, 'device_revoked', 'Device has been revoked');
     }
@@ -1504,7 +1504,7 @@ export class PairingEngine {
     if (!device) {
       throw new ProtocolError(401, 'unknown_device', 'Unknown device');
     }
-    if (device.status !== 'active') {
+    if (device.status !== 'active' || this.store.isEmergencyRevoked(device.app, device.device_id)) {
       throw new ProtocolError(403, 'device_revoked', 'Revoked devices can never rotate keys');
     }
     if (this.config.app && device.app !== this.config.app) {
@@ -1597,7 +1597,7 @@ export class PairingEngine {
     if (!device) {
       throw new ProtocolError(401, 'unknown_device', 'Unknown device');
     }
-    if (device.status !== 'active') {
+    if (device.status !== 'active' || this.store.isEmergencyRevoked(device.app, device.device_id)) {
       throw new ProtocolError(403, 'device_revoked', 'Revoked devices can never rotate keys');
     }
     if (this.config.app && device.app !== this.config.app) {

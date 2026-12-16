@@ -310,3 +310,205 @@ export function watchSignedProjectionFile({
     },
   };
 }
+
+/**
+ * Loads and verifies a signed emergency revocation overlay file into `store`.
+ */
+export function loadSignedRevocationOverlayFile({
+  store,
+  filePath,
+  rosterPubkey,
+  expectedApp,
+  allowVersionReset = false,
+}) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, code: "overlay_missing", message: `Revocation overlay file not found: ${filePath}` };
+  }
+  let envelope;
+  try {
+    envelope = readJsonWithRetry(filePath);
+  } catch (err) {
+    return {
+      ok: false,
+      code: "overlay_unreadable",
+      message: `Revocation overlay file unreadable: ${err?.message || err}`,
+      error: err,
+    };
+  }
+  try {
+    const res = store.loadSignedRevocationOverlay(envelope, rosterPubkey, {
+      expectedApp,
+      allowVersionReset,
+    });
+    return { ok: true, ...res };
+  } catch (err) {
+    return {
+      ok: false,
+      code: err?.code || "overlay_invalid",
+      message: err?.message || String(err),
+      error: err,
+    };
+  }
+}
+
+/**
+ * Cold-start loader for the emergency revocation overlay:
+ * - If `filePath` verifies cleanly, loads and persists it.
+ * - If `filePath` is missing or tampered and a valid persisted overlay exists in
+ *   `store`, re-verifies and keeps that persisted overlay (restored: true).
+ * - If `filePath` is missing and no persisted overlay exists, returns ok: true, absent: true
+ *   so normal startups stay silent.
+ */
+export function loadOrRestoreRevocationOverlayFile({
+  store,
+  filePath,
+  rosterPubkey,
+  expectedApp,
+  allowVersionReset = false,
+}) {
+  const res = loadSignedRevocationOverlayFile({
+    store,
+    filePath,
+    rosterPubkey,
+    expectedApp,
+    allowVersionReset,
+  });
+  if (res.ok) {
+    return { ...res, restored: false, absent: false };
+  }
+  const restored = store.restoreLastSignedRevocationOverlay(rosterPubkey, { expectedApp });
+  if (restored.ok) {
+    return {
+      ok: true,
+      restored: true,
+      absent: false,
+      fallbackCode: res.code,
+      fallbackMessage: res.message,
+      app: restored.app,
+      version: restored.version,
+      count: restored.count,
+      newlyRevokedIds: restored.newlyRevokedIds,
+      restoredIds: restored.restoredIds,
+      changed: restored.changed,
+    };
+  }
+  if (res.code === "overlay_missing") {
+    return {
+      ok: true,
+      restored: false,
+      absent: true,
+      count: 0,
+      newlyRevokedIds: [],
+      restoredIds: [],
+      changed: false,
+    };
+  }
+  return res;
+}
+
+/**
+ * Watches `path.dirname(filePath)` for changes to the signed emergency revocation
+ * overlay file (`revoked-override.json`). Deduplicates repeated errors so a missing
+ * or tampered file logs once while keeping the last good overlay active in memory.
+ */
+export function watchSignedRevocationOverlayFile({
+  store,
+  filePath,
+  rosterPubkey,
+  expectedApp,
+  debounceMs = 80,
+  pollMs = 1000,
+  onReload = () => {},
+  onError = () => {},
+}) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  let lastMtimeMs = 0;
+  let lastSize = -1;
+  let lastErrorKey = null;
+  let timer = null;
+  let watcher = null;
+  let poller = null;
+
+  function statFile() {
+    try {
+      const st = fs.statSync(filePath);
+      return { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return null;
+    }
+  }
+
+  function reloadNow(force = false) {
+    const st = statFile();
+    if (!st) {
+      // Quiet when no overlay has ever existed; log once if an active overlay disappears.
+      if (lastSize !== -1 || store.lastSignedRevocationOverlays.has(expectedApp)) {
+        lastSize = -1;
+        lastMtimeMs = 0;
+        const err = { ok: false, code: "overlay_missing", message: `Revocation overlay missing: ${filePath}` };
+        const key = `${err.code}:${err.message}`;
+        if (key !== lastErrorKey) {
+          lastErrorKey = key;
+          onError(err);
+        }
+      }
+      return null;
+    }
+    if (!force && st.mtimeMs === lastMtimeMs && st.size === lastSize) {
+      return null;
+    }
+    lastMtimeMs = st.mtimeMs;
+    lastSize = st.size;
+    const res = loadSignedRevocationOverlayFile({
+      store,
+      filePath,
+      rosterPubkey,
+      expectedApp,
+    });
+    if (res.ok) {
+      lastErrorKey = null;
+      onReload(res);
+    } else {
+      const key = `${res.code}:${res.message}`;
+      if (key !== lastErrorKey) {
+        lastErrorKey = key;
+        onError(res);
+      }
+    }
+    return res;
+  }
+
+  const initSt = statFile();
+  if (initSt) {
+    lastMtimeMs = initSt.mtimeMs;
+    lastSize = initSt.size;
+  }
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    watcher = fs.watch(dir, (_evt, fname) => {
+      if (fname && fname !== base) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => reloadNow(true), debounceMs);
+    });
+  } catch (err) {
+    onError({ ok: false, code: "watch_unavailable", message: err?.message || String(err), error: err });
+  }
+
+  if (pollMs > 0) {
+    poller = setInterval(() => reloadNow(false), pollMs);
+    poller.unref();
+  }
+
+  return {
+    reloadNow: () => reloadNow(true),
+    close() {
+      clearTimeout(timer);
+      if (poller) clearInterval(poller);
+      if (watcher) {
+        try { watcher.close(); } catch {}
+      }
+    },
+  };
+}

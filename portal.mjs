@@ -50,6 +50,8 @@ import {
   resolveRosterPublicKey,
   loadOrRestoreProjectionFile,
   watchSignedProjectionFile,
+  loadOrRestoreRevocationOverlayFile,
+  watchSignedRevocationOverlayFile,
 } from "./pairing/projection.mjs";
 import { createChillacksClientAuth } from "./pairing/seat-auth.mjs";
 
@@ -1003,6 +1005,7 @@ export function createPortalServer({
   keyFile = process.env.CHILLACKS_KEY_FILE || null,
   deviceId = process.env.CHILLACKS_DEVICE_ID || null,
   devicesFile = null,
+  revokedOverlayFile = null,
   rosterPubkey = process.env.CHILLACKS_ROSTER_PUBKEY || "",
   rosterPubkeyFile = process.env.CHILLACKS_ROSTER_PUBKEY_FILE || "",
   pairingStateFile = process.env.CHILLACKS_PAIRING_STATE || "",
@@ -1021,6 +1024,10 @@ export function createPortalServer({
   const TOKENS_FILE = tokensFile || process.env.CHILLACKS_TOKENS || path.join(dir, "tokens.json");
   const AUTH_FILE = authFile || process.env.CHILLACKS_PORTAL_AUTH || path.join(dir, "portal-auth.json");
   const DEVICES_FILE = devicesFile || process.env.CHILLACKS_DEVICES || path.join(dir, "devices.json");
+  const REVOKED_OVERLAY_FILE =
+    revokedOverlayFile ||
+    process.env.CHILLACKS_REVOKED_OVERLAY ||
+    path.join(path.dirname(DEVICES_FILE), "revoked-override.json");
   const hubAuth = createChillacksClientAuth({
     hub,
     seat: me,
@@ -1054,6 +1061,7 @@ export function createPortalServer({
   let pairingStore = null;
   let pairingEngine = null;
   let devicesWatcher = null;
+  let overlayWatcher = null;
   let hasLoadedProjection = false;
   let initialProjectionStale = false;
   if (pairingActive) {
@@ -1094,6 +1102,21 @@ export function createPortalServer({
       } else {
         pairingStore.projection = null;
         log(`[portal] devices.json not ready (${initProj.code}: ${initProj.message}); refusing key sign-in until a valid signed copy arrives`);
+      }
+      const initOverlay = loadOrRestoreRevocationOverlayFile({
+        store: pairingStore,
+        filePath: REVOKED_OVERLAY_FILE,
+        rosterPubkey: resolvedRosterKey,
+        expectedApp: "chillacks",
+      });
+      if (initOverlay.ok && !initOverlay.absent && !initOverlay.restored) {
+        log(`[portal] revoked-override.json loaded (v${initOverlay.version}, ${initOverlay.count} revoked)`);
+      } else if (initOverlay.ok && initOverlay.restored) {
+        log(
+          `[portal] revoked-override.json unavailable at startup (${initOverlay.fallbackCode}: ${initOverlay.fallbackMessage}); keeping re-verified last good overlay (v${initOverlay.version}, ${initOverlay.count} revoked)`,
+        );
+      } else if (!initOverlay.ok) {
+        log(`[portal] revoked-override.json refused at startup (${initOverlay.code}): ${initOverlay.message}`);
       }
     }
   }
@@ -1280,6 +1303,26 @@ export function createPortalServer({
         } else {
           log(`[portal] devices.json recovered (v${version})`);
         }
+      },
+    });
+    overlayWatcher = watchSignedRevocationOverlayFile({
+      store: pairingStore,
+      filePath: REVOKED_OVERLAY_FILE,
+      rosterPubkey: resolvedRosterKey,
+      expectedApp: "chillacks",
+      debounceMs: 60,
+      pollMs: 500,
+      onReload(res) {
+        for (const devId of res.newlyRevokedIds) dropDeviceWatchers(devId);
+        dropInvalidWatchers();
+        if (res.changed || res.newlyRevokedIds.length > 0 || res.restoredIds.length > 0) {
+          log(
+            `[portal] revoked-override.json reloaded (v${res.version}, ${res.count} revoked, newly_revoked=${res.newlyRevokedIds.length}, restored=${res.restoredIds.length})`,
+          );
+        }
+      },
+      onError(err) {
+        log(`[portal] revoked-override.json reload refused (${err.code}): ${err.message} (keeping last good overlay)`);
       },
     });
   }
@@ -1937,6 +1980,7 @@ export function createPortalServer({
       if (fsWatcher) try { fsWatcher.close(); } catch {}
       if (authFsWatcher) try { authFsWatcher.close(); } catch {}
       if (devicesWatcher) try { devicesWatcher.close(); } catch {}
+      if (overlayWatcher) try { overlayWatcher.close(); } catch {}
       if (pollTimer) clearInterval(pollTimer);
       if (tailTimer) clearTimeout(tailTimer);
       if (authTimer) clearTimeout(authTimer);
