@@ -342,7 +342,7 @@ summary{cursor:pointer;font:12.5px ui-monospace,Consolas,monospace;color:var(--i
 function navHeader(active, extra = "") {
   const link = (href, label, key) =>
     `<a href="${href}"${active === key ? ' class="on"' : ""}>${label}</a>`;
-  return `<header class="nav"><h1>CHILLACKS</h1><nav>${link("/", "Room", "room")}${link("/seats", "Seats", "seats")}${link("/sessions", "Sessions", "sessions")}</nav>${extra}</header>`;
+  return `<header class="nav"><h1>CHILLACKS</h1><nav>${link("/", "Room", "room")}${link("/seats", "Seats", "seats")}${link("/pair", "Pair", "pair")}${link("/sessions", "Sessions", "sessions")}</nav>${extra}</header>`;
 }
 
 function pageShell(title, active, body, script = "", referrer = "no-referrer") {
@@ -508,6 +508,149 @@ document.getElementById('signout-all').onclick=async()=>{
   return pageShell("chillacks sessions", "sessions", `${actions}${rows}`, script);
 }
 
+function renderPairPage(configured) {
+  if (!configured) {
+    return pageShell(
+      "chillacks pair device",
+      "pair",
+      `<div class="card"><h2>Pair a device</h2><p class="dim">Device certificate pairing is not configured on this portal.</p><p class="dim">Set <code>CHILLACKS_PAIRING_ADMIN_URL</code> and <code>CHILLACKS_PAIRING_ADMIN_SECRET_FILE</code> on the host to enable 6-digit device approvals.</p></div>`,
+    );
+  }
+  const body = `
+    <div class="card">
+      <h2>Pair a device</h2>
+      <p class="dim">Enter the 6-digit code shown on the device, confirm its name and key fingerprint match your device screen, then approve.</p>
+      <form id="pair-lookup-form" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px">
+        <input id="pair-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="9" placeholder="123 456" aria-label="6-digit pairing code" style="background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:10px 14px;font:600 20px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.12em;width:150px">
+        <button type="submit" class="go" id="lookup-btn">Look up</button>
+      </form>
+      <p id="pair-msg" role="status" style="margin-top:10px"></p>
+    </div>
+    <div class="card" id="pair-preview" style="display:none">
+      <h3 style="margin-top:0">Verify device details</h3>
+      <div class="meta"><span>Device:</span><strong id="pv-name"></strong></div>
+      <div class="meta"><span>Key fingerprint:</span><code id="pv-fp" style="font-size:16px;font-weight:700;color:var(--warm)"></code></div>
+      <div class="meta"><span>App:</span><span id="pv-app"></span><span>Scopes:</span><span id="pv-scopes"></span></div>
+      <div class="meta"><span>Expires:</span><span id="pv-exp"></span></div>
+      <p class="dim" style="margin-top:8px">Only approve if the key fingerprint above matches the screen of the device in your hand.</p>
+      <div style="display:flex;gap:10px;margin-top:12px">
+        <button type="button" class="go" id="approve-btn">Approve device</button>
+        <button type="button" class="danger" id="reject-btn">Reject</button>
+      </div>
+    </div>
+    <div class="card" id="pair-done" style="display:none">
+      <h3 style="margin-top:0;color:var(--ok)">Device paired</h3>
+      <div class="meta"><span>Device:</span><strong id="dn-name"></strong></div>
+      <div class="meta"><span>Device ID:</span><code id="dn-id"></code></div>
+      <div class="meta"><span>Fingerprint:</span><code id="dn-fp"></code></div>
+      <div class="meta"><span>Certificate expires:</span><span id="dn-exp"></span></div>
+    </div>
+  `;
+  const script = `
+(function(){
+  const form=document.getElementById('pair-lookup-form');
+  const codeEl=document.getElementById('pair-code');
+  const msgEl=document.getElementById('pair-msg');
+  const prevEl=document.getElementById('pair-preview');
+  const doneEl=document.getElementById('pair-done');
+  const approveBtn=document.getElementById('approve-btn');
+  const rejectBtn=document.getElementById('reject-btn');
+  let active=null;
+  function setMsg(text, isErr){
+    msgEl.textContent=text||'';
+    msgEl.className=isErr?'err':'dim';
+  }
+  function fmtIso(ms){
+    if(!ms) return '';
+    try{ return new Date(ms).toISOString().replace('T',' ').slice(0,19)+'Z'; }catch{ return String(ms); }
+  }
+  form.addEventListener('submit', async (ev)=>{
+    ev.preventDefault();
+    prevEl.style.display='none';
+    doneEl.style.display='none';
+    active=null;
+    const code=String(codeEl.value||'').replace(/[\\s-]+/g,'');
+    if(!/^[0-9]{6}$/.test(code)){
+      setMsg('Enter a 6-digit numeric code.', true);
+      return;
+    }
+    setMsg('Looking up code...', false);
+    try{
+      const r=await fetch('/api/pair/lookup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code})});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok){
+        setMsg(j.message||j.error||('Lookup failed ('+r.status+')'), true);
+        return;
+      }
+      active={pair_id:j.pair_id,code};
+      document.getElementById('pv-name').textContent=j.device_name||'';
+      document.getElementById('pv-fp').textContent=j.fingerprint||'';
+      document.getElementById('pv-app').textContent=j.app||'';
+      document.getElementById('pv-scopes').textContent=Array.isArray(j.scopes)?j.scopes.join(', '):'';
+      document.getElementById('pv-exp').textContent=fmtIso(j.expires_at);
+      setMsg('', false);
+      prevEl.style.display='block';
+    }catch(err){
+      setMsg('Could not reach pairing service.', true);
+    }
+  });
+  approveBtn.onclick=async()=>{
+    if(!active) return;
+    approveBtn.disabled=true;
+    rejectBtn.disabled=true;
+    setMsg('Approving device...', false);
+    try{
+      const r=await fetch('/api/pair/approve',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(active)});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok){
+        setMsg(j.message||j.error||('Approve failed ('+r.status+')'), true);
+        approveBtn.disabled=false;
+        rejectBtn.disabled=false;
+        return;
+      }
+      prevEl.style.display='none';
+      document.getElementById('dn-name').textContent=j.device_name||'';
+      document.getElementById('dn-id').textContent=j.device_id||'';
+      document.getElementById('dn-fp').textContent=j.fingerprint||'';
+      document.getElementById('dn-exp').textContent=fmtIso(j.not_after);
+      doneEl.style.display='block';
+      codeEl.value='';
+      active=null;
+      setMsg('Approved. Your device will receive its certificate automatically.', false);
+    }catch{
+      setMsg('Approve request failed.', true);
+    }finally{
+      approveBtn.disabled=false;
+      rejectBtn.disabled=false;
+    }
+  };
+  rejectBtn.onclick=async()=>{
+    if(!active) return;
+    approveBtn.disabled=true;
+    rejectBtn.disabled=true;
+    try{
+      const r=await fetch('/api/pair/reject',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(active)});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok){
+        setMsg(j.message||j.error||('Reject failed ('+r.status+')'), true);
+      }else{
+        prevEl.style.display='none';
+        codeEl.value='';
+        active=null;
+        setMsg('Pairing request rejected.', false);
+      }
+    }catch{
+      setMsg('Reject request failed.', true);
+    }finally{
+      approveBtn.disabled=false;
+      rejectBtn.disabled=false;
+    }
+  };
+})();
+`;
+  return pageShell("chillacks pair device", "pair", body, script);
+}
+
 // --- Main room page (uses textContent only; root-relative URLs) -------------
 
 const ROOM_PAGE = /* html */ `<!doctype html>
@@ -613,7 +756,7 @@ const ROOM_PAGE = /* html */ `<!doctype html>
 <header>
   <button class="chip" id="drawer" aria-label="conversations" aria-controls="side" aria-expanded="false">&#9776;</button>
   <h1>CHILLACKS</h1>
-  <nav><a href="/" class="on">Room</a><a href="/seats">Seats</a><a href="/sessions">Sessions</a></nav>
+  <nav><a href="/" class="on">Room</a><a href="/seats">Seats</a><a href="/pair">Pair</a><a href="/sessions">Sessions</a></nav>
 </header>
 <main>
   <nav id="side" aria-label="conversations">
@@ -1210,6 +1353,9 @@ export function createPortalServer({
   pairingEnabled = null,
   legacySignin = process.env.CHILLACKS_LEGACY_SIGNIN !== "0",
   projectionMaxAgeMs = Number(process.env.CHILLACKS_PROJECTION_MAX_AGE_MS || 300_000),
+  pairingAdminUrl = process.env.CHILLACKS_PAIRING_ADMIN_URL || "",
+  pairingAdminSecret = process.env.CHILLACKS_PAIRING_ADMIN_SECRET || "",
+  pairingAdminSecretFile = process.env.CHILLACKS_PAIRING_ADMIN_SECRET_FILE || "",
   publicUrl = process.env.CHILLACKS_PORTAL_URL || "",
   now = () => Date.now(),
   fetch: fetchImpl = globalThis.fetch,
@@ -1240,6 +1386,60 @@ export function createPortalServer({
   });
   const TOKEN = hubAuth.legacyToken || "";
   const auth = openAuthStore(AUTH_FILE);
+
+  // Local-only bridge to house-pairing's loopback admin approval API (T406).
+  // Refuses any non-loopback URL so the bridge secret never crosses a network.
+  let resolvedPairingAdminUrl = "";
+  let resolvedPairingAdminSecret = "";
+  if (pairingAdminUrl) {
+    let parsedAdmin;
+    try {
+      parsedAdmin = new URL(pairingAdminUrl);
+    } catch {
+      throw new Error(`Invalid CHILLACKS_PAIRING_ADMIN_URL: ${pairingAdminUrl}`);
+    }
+    const h = parsedAdmin.hostname;
+    if (
+      parsedAdmin.protocol !== "http:" ||
+      !(h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "localhost")
+    ) {
+      throw new Error(`CHILLACKS_PAIRING_ADMIN_URL must be loopback http://127.0.0.1 (got ${pairingAdminUrl})`);
+    }
+    resolvedPairingAdminUrl = parsedAdmin.origin;
+    if (pairingAdminSecret) {
+      resolvedPairingAdminSecret = String(pairingAdminSecret).trim();
+    } else if (pairingAdminSecretFile && fs.existsSync(pairingAdminSecretFile)) {
+      resolvedPairingAdminSecret = fs.readFileSync(pairingAdminSecretFile, "utf8").trim();
+    }
+  }
+  const pairingBridgeReady = Boolean(resolvedPairingAdminUrl && resolvedPairingAdminSecret);
+
+  async function callPairingAdmin(adminPath, payload) {
+    if (!pairingBridgeReady) {
+      return { status: 503, body: { error: "pairing_not_configured", message: "Device pairing bridge is not configured" } };
+    }
+    try {
+      const r = await fetchImpl(`${resolvedPairingAdminUrl}${adminPath}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${resolvedPairingAdminSecret}`,
+        },
+        body: JSON.stringify(payload),
+        redirect: "error",
+      });
+      const text = await r.text();
+      let body;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = { error: "bad_upstream", message: "Pairing service returned non-JSON response" };
+      }
+      return { status: r.status, body };
+    } catch {
+      return { status: 502, body: { error: "pairing_unavailable", message: "Pairing service is unreachable" } };
+    }
+  }
 
   const PAIRING_STATE_FILE =
     pairingStateFile === "memory" || pairingStateFile === "off"
@@ -2125,6 +2325,57 @@ export function createPortalServer({
     // --- Sessions management & sign-out ---
     if (req.method === "GET" && route === "/sessions") {
       return sendHtml(res, 200, renderSessionsPage(auth.listSessions({ now: t }), session.id));
+    }
+
+    if (req.method === "GET" && (route === "/pair" || route === "/pair/")) {
+      return sendHtml(res, 200, renderPairPage(pairingBridgeReady));
+    }
+
+    if (req.method === "POST" && route === "/api/pair/lookup") {
+      let body;
+      try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { error: "bad_json" }); }
+      const out = await callPairingAdmin("/admin/lookup", { code: String(body?.code ?? "") });
+      if (out.status !== 200) return sendJson(res, out.status, { error: out.body?.error || "lookup_failed", message: out.body?.message || "Lookup failed" });
+      return sendJson(res, 200, {
+        ok: true,
+        pair_id: out.body.pair_id,
+        device_name: out.body.device_name,
+        fingerprint: out.body.fingerprint,
+        app: out.body.app,
+        scopes: out.body.scopes,
+        expires_at: out.body.expires_at,
+      });
+    }
+
+    if (req.method === "POST" && route === "/api/pair/approve") {
+      let body;
+      try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { error: "bad_json" }); }
+      const out = await callPairingAdmin("/admin/approve", {
+        pair_id: String(body?.pair_id ?? ""),
+        code: String(body?.code ?? ""),
+        approved_by: session.name || me,
+      });
+      if (out.status !== 200) return sendJson(res, out.status, { error: out.body?.error || "approve_failed", message: out.body?.message || "Approve failed" });
+      return sendJson(res, 200, {
+        ok: true,
+        device_id: out.body.device_id,
+        device_name: out.body.device_name,
+        fingerprint: out.body.fingerprint,
+        app: out.body.app,
+        not_after: out.body.not_after,
+      });
+    }
+
+    if (req.method === "POST" && route === "/api/pair/reject") {
+      let body;
+      try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { error: "bad_json" }); }
+      const out = await callPairingAdmin("/admin/reject", {
+        pair_id: String(body?.pair_id ?? ""),
+        code: String(body?.code ?? ""),
+        rejected_by: session.name || me,
+      });
+      if (out.status !== 200) return sendJson(res, out.status, { error: out.body?.error || "reject_failed", message: out.body?.message || "Reject failed" });
+      return sendJson(res, 200, { ok: true, status: out.body.status || "rejected" });
     }
 
     if (req.method === "GET" && route === "/api/sessions") {
