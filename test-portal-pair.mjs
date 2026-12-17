@@ -6,6 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { createPortalServer } from "./portal.mjs";
+import {
+  PROTOCOL_VERSION,
+  buildAuthMessage,
+  generateDeviceKeyPair,
+  signMessage,
+  signProjectionEnvelope,
+} from "./pairing/crypto.mjs";
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "chillacks-pair-"));
@@ -199,6 +206,177 @@ describe("portal /pair device certificate approval bridge (T406)", () => {
       assert.equal(reject.status, 200);
       assert.equal((await reject.json()).status, "rejected");
       assert.equal(adminCalls[2].body.rejected_by, "owner");
+    } finally {
+      await portal.close();
+      await new Promise((r) => mockAdmin.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding 2: paired human with portal:access only (no pair:approve) is refused on /pair and all /api/pair/* routes", async () => {
+    const dir = makeTmpDir();
+    const adminSecret = crypto.randomBytes(24).toString("hex");
+    const secretFile = path.join(dir, "admin.secret");
+    fs.writeFileSync(secretFile, `${adminSecret}\n`, { mode: 0o600 });
+
+    const rosterKey = generateDeviceKeyPair("ed25519");
+    const viewerKey = generateDeviceKeyPair("ed25519");
+    const approverKey = generateDeviceKeyPair("ed25519");
+
+    const devicesFile = path.join(dir, "devices.json");
+    const env = signProjectionEnvelope(
+      {
+        v: PROTOCOL_VERSION,
+        app: "chillacks",
+        version: 1,
+        generated_at: Date.now(),
+        expires_at: Date.now() + 300_000,
+        devices: [
+          {
+            device_id: "dev_viewer_human_00000001",
+            device_kind: "human",
+            device_name: "Read-only Tablet",
+            alg: "ed25519",
+            pubkey: viewerKey.publicKey,
+            fingerprint: viewerKey.fingerprint,
+            app: "chillacks",
+            scopes: ["portal:access"],
+            status: "active",
+            approved_by: "owner",
+          },
+          {
+            device_id: "dev_approver_human_000002",
+            device_kind: "human",
+            device_name: "Owner Approver",
+            alg: "ed25519",
+            pubkey: approverKey.publicKey,
+            fingerprint: approverKey.fingerprint,
+            app: "chillacks",
+            scopes: ["portal:access", "pair:approve"],
+            status: "active",
+            approved_by: "owner",
+          },
+        ],
+      },
+      rosterKey.privateKeyPem,
+    );
+    fs.writeFileSync(devicesFile, JSON.stringify(env));
+
+    const adminCalls = [];
+    const mockAdmin = http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        adminCalls.push(req.url);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            pair_id: "b".repeat(32),
+            device_name: "New Phone",
+            fingerprint: "AAAA:BBBB:CCCC:DDDD",
+            app: "stewards-app",
+            scopes: ["offload:use"],
+            expires_at: Date.now() + 300_000,
+            device_id: "dev_999999999999999999999999",
+            not_after: Date.now() + 90 * 86_400_000,
+            status: "rejected",
+          }),
+        );
+      });
+    });
+    await new Promise((r) => mockAdmin.listen(0, "127.0.0.1", r));
+    const adminPort = mockAdmin.address().port;
+
+    const portal = createPortalServer({
+      host: "127.0.0.1",
+      port: 0,
+      dir,
+      me: "owner",
+      token: "test-tok",
+      devicesFile,
+      rosterPubkey: rosterKey.publicKey,
+      pairingStateFile: "memory",
+      pairingAdminUrl: `http://127.0.0.1:${adminPort}`,
+      pairingAdminSecretFile: secretFile,
+      startPresence: false,
+      watchArchive: false,
+      log: () => {},
+    });
+    const addr = await portal.listen();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    portal.setPublicUrl(baseUrl);
+
+    async function authDevice(deviceId, keyPair) {
+      const ch = await fetch(`${baseUrl}/v1/auth/challenge`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: baseUrl },
+        body: JSON.stringify({ device_id: deviceId }),
+      });
+      assert.equal(ch.status, 200);
+      const chJson = await ch.json();
+      const msg = buildAuthMessage({
+        app: "chillacks",
+        device_id: deviceId,
+        challenge_id: chJson.challenge_id,
+        nonce: chJson.nonce,
+        expires_at: chJson.expires_at,
+      });
+      const sig = signMessage("ed25519", keyPair.privateKeyPem, msg);
+      const ver = await fetch(`${baseUrl}/v1/auth/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: baseUrl },
+        body: JSON.stringify({
+          device_id: deviceId,
+          challenge_id: chJson.challenge_id,
+          signature: sig,
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return (await ver.json()).session_token;
+    }
+
+    try {
+      // 1. Paired human with portal:access ONLY (no pair:approve) -> 403 on /pair and all three APIs
+      const viewerTok = await authDevice("dev_viewer_human_00000001", viewerKey);
+      const vHtml = await fetch(`${baseUrl}/pair`, {
+        headers: { authorization: `Bearer ${viewerTok}` },
+      });
+      assert.equal(vHtml.status, 403);
+
+      for (const apiPath of ["/api/pair/lookup", "/api/pair/approve", "/api/pair/reject"]) {
+        const r = await fetch(`${baseUrl}${apiPath}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${viewerTok}`,
+            origin: baseUrl,
+          },
+          body: JSON.stringify({ pair_id: "b".repeat(32), code: "123456" }),
+        });
+        assert.equal(r.status, 403, `${apiPath} must refuse portal:access without pair:approve`);
+        const j = await r.json();
+        assert.equal(j.error, "pair_approve_scope_required");
+      }
+      assert.equal(adminCalls.length, 0, "loopback admin must never be called without pair:approve");
+
+      // 2. Paired human WITH portal:access + pair:approve -> 200 on /pair and /api/pair/lookup
+      const approverTok = await authDevice("dev_approver_human_000002", approverKey);
+      const aHtml = await fetch(`${baseUrl}/pair`, {
+        headers: { authorization: `Bearer ${approverTok}` },
+      });
+      assert.equal(aHtml.status, 200);
+      const aLookup = await fetch(`${baseUrl}/api/pair/lookup`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${approverTok}`,
+          origin: baseUrl,
+        },
+        body: JSON.stringify({ code: "123456" }),
+      });
+      assert.equal(aLookup.status, 200);
+      assert.equal(adminCalls.length, 1);
     } finally {
       await portal.close();
       await new Promise((r) => mockAdmin.close(r));

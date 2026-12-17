@@ -2327,11 +2327,37 @@ export function createPortalServer({
       return sendHtml(res, 200, renderSessionsPage(auth.listSessions({ now: t }), session.id));
     }
 
+    const canApprovePairing =
+      session.kind === "legacy" ||
+      Boolean(
+        session.actor &&
+          session.actor.device_kind === "human" &&
+          Array.isArray(session.actor.scopes) &&
+          session.actor.scopes.includes("pair:approve"),
+      );
+
     if (req.method === "GET" && (route === "/pair" || route === "/pair/")) {
+      if (!canApprovePairing) {
+        return sendHtml(
+          res,
+          403,
+          pageShell(
+            "chillacks pair device",
+            "pair",
+            `<div class="card"><h2>Pairing approval restricted</h2><p class="err">This device lacks the required <code>pair:approve</code> scope.</p></div>`,
+          ),
+        );
+      }
       return sendHtml(res, 200, renderPairPage(pairingBridgeReady));
     }
 
     if (req.method === "POST" && route === "/api/pair/lookup") {
+      if (!canApprovePairing) {
+        return sendJson(res, 403, {
+          error: "pair_approve_scope_required",
+          message: 'Device lacks required "pair:approve" scope',
+        });
+      }
       let body;
       try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { error: "bad_json" }); }
       const out = await callPairingAdmin("/admin/lookup", { code: String(body?.code ?? "") });
@@ -2348,6 +2374,12 @@ export function createPortalServer({
     }
 
     if (req.method === "POST" && route === "/api/pair/approve") {
+      if (!canApprovePairing) {
+        return sendJson(res, 403, {
+          error: "pair_approve_scope_required",
+          message: 'Device lacks required "pair:approve" scope',
+        });
+      }
       let body;
       try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { error: "bad_json" }); }
       const out = await callPairingAdmin("/admin/approve", {
@@ -2367,6 +2399,12 @@ export function createPortalServer({
     }
 
     if (req.method === "POST" && route === "/api/pair/reject") {
+      if (!canApprovePairing) {
+        return sendJson(res, 403, {
+          error: "pair_approve_scope_required",
+          message: 'Device lacks required "pair:approve" scope',
+        });
+      }
       let body;
       try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { error: "bad_json" }); }
       const out = await callPairingAdmin("/admin/reject", {
