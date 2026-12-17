@@ -10,7 +10,7 @@ import {
   PROTOCOL_VERSION,
   buildAuthMessage,
   generateDeviceKeyPair,
-  signMessage,
+  signBytes,
   signProjectionEnvelope,
 } from "./pairing/crypto.mjs";
 
@@ -322,7 +322,7 @@ describe("portal /pair device certificate approval bridge (T406)", () => {
         nonce: chJson.nonce,
         expires_at: chJson.expires_at,
       });
-      const sig = signMessage("ed25519", keyPair.privateKeyPem, msg);
+      const sig = signBytes("ed25519", keyPair.privateKeyPem, msg);
       const ver = await fetch(`${baseUrl}/v1/auth/verify`, {
         method: "POST",
         headers: { "content-type": "application/json", origin: baseUrl },
