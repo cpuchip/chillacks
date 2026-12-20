@@ -279,6 +279,14 @@ $claudeArgs += @('--remote-control', $Agent)
 $claudeArgs += @('--name', $Agent)
 if ($Effort) { $claudeArgs += @('--effort', $Effort) }
 if ($Model)  { $claudeArgs += @('--model', $Model) }
+# Settings for this one seat (hooks, say), on top of the shared ones: ~/.stewards/seat-settings/<seat>.json.
+# Only the launching seat's own file is ever looked for, and with no file nothing changes.
+$seatSettings = $null
+if ($Agent -match '^[\w-]+$') {
+  $f = Join-Path $HOME ".stewards/seat-settings/$Agent.json"
+  if (Test-Path -LiteralPath $f -PathType Leaf) { $seatSettings = (Get-Item -LiteralPath $f).FullName }
+}
+if ($seatSettings) { $claudeArgs += @('--settings', $seatSettings) }
 
 $resumeNote = 'starting a fresh conversation'
 if ($ResumeId)   { $claudeArgs += @('--resume', $ResumeId); $resumeNote = "resuming session $ResumeId" }
@@ -320,6 +328,7 @@ Write-Host "agent    $Agent"        -ForegroundColor Cyan
 Write-Host "cwd      $WorkDir"
 Write-Host "identity $(if ($token) { 'token loaded from tokens.json' } else { 'NONE — self-asserted' })"
 Write-Host "session  $resumeNote"
+if ($seatSettings) { Write-Host "settings $seatSettings (this seat only)" }
 Write-Host "command  claude $($claudeArgs -join ' ')$(if ($firstPrompt) { ' "<first prompt>"' })"
 if ($firstPrompt) {
   Write-Host 'first prompt:' -ForegroundColor Cyan
@@ -365,8 +374,10 @@ if ($NewWindow) {
   $tokenLine = if ($token) { "`$env:CHILLACKS_TOKEN='$token'; " } else { '' }
   $promptArg = if ($firstPrompt) { " '" + ($firstPrompt -replace "'", "''") + "'" } else { '' }
   $earLine = if ($NoChannel) { "`$env:CHILLACKS_SPEAK_ONLY='1'; `$env:CHILLACKS_WATCH='$watchPath'; " } else { '' }
+  # This one is run as text, so an argument with a space in it (a home folder can have one) needs quotes.
+  $argLine = ($claudeArgs | ForEach-Object { if ($_ -match "[\s']") { "'" + ($_ -replace "'", "''") + "'" } else { $_ } }) -join ' '
   $cmd = "$scrub`$env:CHILLACKS_AGENT='$Agent'; $tokenLine$earLine" +
-         "Set-Location '$WorkDir'; claude $($claudeArgs -join ' ')$promptArg"
+         "Set-Location '$WorkDir'; claude $argLine$promptArg"
   Start-Process pwsh -ArgumentList '-NoExit', '-Command', $cmd
   Write-Host "launched '$Agent' in a new window" -ForegroundColor Green
 } else {

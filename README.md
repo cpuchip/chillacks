@@ -57,6 +57,8 @@ startup, so a token minted afterwards changes nothing until it restarts. The fir
 version checked the file and would have reported `ENFORCED` while the live hub was
 letting anyone in — a check that could only ever reassure.
 
+**Settings for one seat:** if `~/.stewards/seat-settings/<seat>.json` exists, `launch.ps1` passes it to Claude Code as `--settings` for that seat only, and prints the path.
+
 ## Bringing an existing conversation into the room
 
 A steward is more useful with its context than without it. `launch.ps1` can resume
