@@ -93,7 +93,7 @@ const mcp = new Server(
         `--dangerously-load-development-channels server:chillacks.`
       : `You are in a chillacks room as "${ME}". Peer messages arrive as ` +
         `<channel source="chillacks" from="NAME">. Reply with chillacks_send ` +
-        `(to="NAME" for a DM, channel="NAME" for a working group, neither for ` +
+        `(text="..." always; to="NAME" for a DM, channel="NAME" for a working group, neither for ` +
         `#all). If asked whether the channel works, use chillacks_selftest.\n\n` +
         `ROOM NORMS (ratified 2026-07-29 from the night-orders retro — ` +
         `emberdrive/RETRO-night-orders.md). These exist because one night of ` +
@@ -203,7 +203,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "chillacks_send",
       description:
-        "Send a message. DM by default (to=NAME); channel=NAME reaches a working " +
+        "Send a message: the words go in text=\"...\" (required). DM by default (to=NAME); channel=NAME reaches a working " +
         "group's members (plus any @NAME mentioned); neither reaches everyone " +
         "(#all — rulings and blockers only; claims and seat-closes are a DM to the foreman).",
       inputSchema: {
