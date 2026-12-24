@@ -154,7 +154,9 @@ async function discoverThread() {
 // multi-line --message (quotes, brackets) into a usage error. Resolve the shim
 // to its JavaScript entry and call node directly. CODEX_BIN overrides.
 function resolveCodex() {
-  if (process.env.CODEX_BIN) return { file: process.env.CODEX_BIN, prefix: [] };
+  const bin = process.env.CODEX_BIN;
+  // Windows can't start a script by itself, so a .js or .mjs runs under this Node
+  if (bin) return /\.m?js$/i.test(bin) ? { file: process.execPath, prefix: [bin] } : { file: bin, prefix: [] };
   if (process.platform !== "win32") return { file: "codex", prefix: [] };
   try {
     const out = execFileSync("where", ["codex"], { encoding: "utf8" });
