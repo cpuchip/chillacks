@@ -473,7 +473,7 @@ function renderSeatPage(seat, turns) {
   return pageShell(`seat ${seat}`, "seats", `${head}${cards}`);
 }
 
-function renderSessionsPage(sessions, currentId) {
+function renderSessionsPage(sessions, currentId, { paired = false } = {}) {
   const rows = sessions.length
     ? sessions
         .map(
@@ -505,7 +505,10 @@ document.getElementById('signout-all').onclick=async()=>{
   location.href='/';
 };
 `;
-  return pageShell("chillacks sessions", "sessions", `${actions}${rows}`, script);
+  const note = paired
+    ? `<p class="dim">A paired device signs in again with its own key. To keep one out for good, remove it from the house's device list.</p>`
+    : "";
+  return pageShell("chillacks sessions", "sessions", `${actions}${note}${rows}`, script);
 }
 
 function renderPairPage(configured) {
@@ -787,6 +790,8 @@ const $=s=>document.querySelector(s);
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;};
 const DOT=" "+String.fromCharCode(183)+" ";
 let ME="michael";
+// a channel may be named like a built-in ("constructor"), so only the roster's own names count
+const chanMembers=c=>roster.channels&&Object.hasOwn(roster.channels,c)?roster.channels[c]:null;
 let convs=new Map(), seats=[], roster={members:[],seats:{},channels:{},status:{},claims:{}};
 let current=null, loading=false, pending=[], oldestId=null, newestId=0;
 const rendered=new Set();
@@ -873,10 +878,10 @@ function renderSide(){
   const chans=new Map();
   for(const c of convs.values()) if(c.kind==="channel") chans.set(c.key.slice(1),c.last_ts);
   for(const c of Object.keys(roster.channels||{})) if(!chans.has(c)) chans.set(c,new Date(nowMs).toISOString());
-  const live2=[...chans].filter(([c])=>roster.channels&&roster.channels[c]).map(([c,ts])=>({c,ts}));
-  const gone=foldIdle([...chans].filter(([c])=>!(roster.channels&&roster.channels[c])).map(([c,ts])=>({c,ts})),nowMs,x=>x.ts);
+  const live2=[...chans].filter(([c])=>chanMembers(c)).map(([c,ts])=>({c,ts}));
+  const gone=foldIdle([...chans].filter(([c])=>!chanMembers(c)).map(([c,ts])=>({c,ts})),nowMs,x=>x.ts);
   const chanRow=x=>{
-    const mem=(roster.channels&&roster.channels[x.c])||[];
+    const mem=chanMembers(x.c)||[];
     const joined=mem.includes(ME);
     const b=el("button","tiny",joined?"leave":"join");
     b.onclick=e=>{e.stopPropagation();channelAction(joined?"leave":"join",x.c);};
@@ -1089,7 +1094,7 @@ function renderHead(){
   let sub="";
   const extra=[];
   if(k==="all") sub="Everything sent in the room. A message here goes to #all, everyone.";
-  else if(k==="channel"){const mem=(roster.channels&&roster.channels[key.slice(1)])||[];sub=mem.length?"members: "+mem.join(", "):"no members now";}
+  else if(k==="channel"){const mem=chanMembers(key.slice(1))||[];sub=mem.length?"members: "+mem.join(", "):"no members now";}
   else if(!hasMe(key)) sub="Between agents. Read only until you write; your message starts a group DM with them.";
   else if(k==="dm"){
     const n=convMembers(key).filter(x=>x!==ME)[0]||ME;
@@ -1645,6 +1650,35 @@ export function createPortalServer({
         try { w.res.end(); } catch {}
       }
     }
+  }
+
+  /** Paired devices that hold a session here, one row each, in the shape of auth.listSessions(). */
+  function pairedSessions(t) {
+    if (!pairingActive || !pairingStore) return [];
+    const rows = new Map();
+    for (const s of pairingStore.sessions.values()) {
+      if (!(t < s.expires_at)) continue;
+      const dev = pairingStore.getDevice(s.device_id);
+      const row = rows.get(s.device_id);
+      const created = s.issued_at ?? null;
+      if (row) {
+        row.expires = Math.max(row.expires, s.expires_at);
+        if (created !== null) row.created = Math.min(row.created ?? created, created);
+      } else
+        rows.set(s.device_id, {
+          id: s.device_id, name: dev?.device_name || "", label: "paired device", userAgent: "",
+          created, expires: s.expires_at, revoked: null, active: true,
+        });
+    }
+    return [...rows.values()];
+  }
+  const allSessions = (t) => [...pairedSessions(t), ...auth.listSessions({ now: t })];
+  /** Ends every session of one paired device; how many there were. */
+  function signOutPaired(deviceId) {
+    if (!pairingActive || !pairingStore) return 0;
+    const n = pairingStore.purgeSessionsForDevice(deviceId);
+    if (n) dropDeviceWatchers(deviceId);
+    return n;
   }
 
   function dropDeviceWatchers(deviceId) {
@@ -2324,7 +2358,7 @@ export function createPortalServer({
 
     // --- Sessions management & sign-out ---
     if (req.method === "GET" && route === "/sessions") {
-      return sendHtml(res, 200, renderSessionsPage(auth.listSessions({ now: t }), session.id));
+      return sendHtml(res, 200, renderSessionsPage(allSessions(t), session.id, { paired: pairingActive }));
     }
 
     const canApprovePairing =
@@ -2417,16 +2451,18 @@ export function createPortalServer({
     }
 
     if (req.method === "GET" && route === "/api/sessions") {
-      return sendJson(res, 200, { current: session.id, sessions: auth.listSessions({ now: t }) });
+      return sendJson(res, 200, { current: session.id, sessions: allSessions(t) });
     }
 
     const revokeMatch = /^\/api\/sessions\/([^/]+)\/revoke$/.exec(route);
     if (req.method === "POST" && revokeMatch) {
       let id = "";
       try { id = decodeURIComponent(revokeMatch[1]); } catch { id = ""; }
-      const okRev = auth.revokeSession(id, { now: t });
-      if (!okRev) return sendJson(res, 404, { error: "session not found" });
-      dropSessionWatchers(id);
+      if (signOutPaired(id) === 0) {
+        const okRev = auth.revokeSession(id, { now: t });
+        if (!okRev) return sendJson(res, 404, { error: "session not found" });
+        dropSessionWatchers(id);
+      }
       const extra = id === session.id ? { "set-cookie": clearCookieHeader({ secure }) } : {};
       return sendJson(res, 200, { ok: true, revoked: id }, extra);
     }
@@ -2434,19 +2470,16 @@ export function createPortalServer({
     if (req.method === "POST" && route === "/api/signout") {
       let body = {};
       try { body = JSON.parse((await readBody(req)) || "{}"); } catch {}
-      if (session.kind === "pairing" && pairingStore) {
-        if (body && body.all === true) {
-          pairingStore.purgeSessionsForDevice(session.deviceId);
-          dropDeviceWatchers(session.deviceId);
-        } else {
-          try {
-            pairingStore.sessions.delete(hashSessionToken(session.rawToken));
-          } catch {}
-          dropSessionWatchers(session.id);
-        }
-      } else if (body && body.all === true) {
-        auth.revokeAll(session.name, { now: t });
+      if (body && body.all === true) {
+        // every way in, whichever kind of session asks: link sign-ins and paired devices
+        auth.revokeAll(null, { now: t });
+        for (const s of pairedSessions(t)) signOutPaired(s.id);
         dropSessionWatchers(null);
+      } else if (session.kind === "pairing" && pairingStore) {
+        try {
+          pairingStore.sessions.delete(hashSessionToken(session.rawToken));
+        } catch {}
+        dropSessionWatchers(session.id);
       } else {
         auth.revokeSession(session.id, { now: t });
         dropSessionWatchers(session.id);

@@ -63,6 +63,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
+import { oneLine } from "./frame.mjs";
 
 const log = (...a) => console.error(`[stewards-bridge] ${new Date().toISOString()}`, ...a);
 function die(msg) { log(msg); process.exit(2); }
@@ -397,7 +398,7 @@ async function inbound(msg) {
     state.seen[`${key}:noted`] = 1;
     saveState();
   }
-  await wake(key, "inbox", `[${SEAT} inbox] from ${msg.from} (#${msg.id}${groupNote(msg)}): ${String(msg.text).slice(0, 200)}`, null);
+  await wake(key, "inbox", `[${SEAT} inbox] from ${msg.from} (#${msg.id}${groupNote(msg)}): ${oneLine(msg.text).slice(0, 200)}`, null);
 }
 async function catchUp() {
   const res = await hubAuth.fetch(`${HUB}/history?limit=200`);

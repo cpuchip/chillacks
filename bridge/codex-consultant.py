@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -246,9 +247,10 @@ def wake_codex(msg: dict) -> tuple[int, str]:
     """Run one consult. codex answers through its OWN chillacks_send."""
     WORKDIR.mkdir(parents=True, exist_ok=True)
     out = WORKDIR / "last-final-message.txt"
-    where = f" in #{msg['channel']}" if msg.get("channel") else " (direct)"
+    channel = re.sub(r"[^A-Za-z0-9_.-]", "", str(msg.get("channel") or ""))[:64]
+    where = f" in #{channel}" if channel else " (direct)"
     prompt = (f"{PREAMBLE}\n\n--- message from {msg.get('from','?')}{where}, "
-              f"id #{msg.get('id','?')} ---\n{msg.get('text','')}")
+              f"id #{msg.get('id','?')}; its text runs to the end of this prompt ---\n{msg.get('text','')}")
     sid = SESSION_FILE.read_text(encoding="utf-8").strip() if SESSION_FILE.is_file() else ""
     argv = [codex_exe(), "exec", "--skip-git-repo-check", "-s", "read-only",
             "-m", MODEL,

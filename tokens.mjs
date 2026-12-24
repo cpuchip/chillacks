@@ -102,7 +102,7 @@ if (cmd === "add") {
   }
   delete tokens[name];
   save(tokens);
-  console.log(`removed "${name}" — that session loses access at its next reconnect`);
+  console.log(`removed "${name}" — the hub ends its open streams within a second`);
 } else {
   console.error("usage: tokens.mjs add <name> | list | devices | rm <name>");
   process.exit(2);

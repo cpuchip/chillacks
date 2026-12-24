@@ -24,6 +24,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import os from "node:os";
 import { REACT_EMOJIS } from "./conv.mjs";
+import { inset, label, oneLine, plainTags } from "./frame.mjs";
 import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 // Naming yourself is how you JOIN. Without CHILLACKS_AGENT the shim stays a
@@ -408,10 +409,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const r = await hubFetch("/roster");
       const j = await r.json();
       const chans = Object.entries(j.channels || {})
-        .map(([c, m]) => `#${c}[${m.join(",")}]`)
+        .map(([c, m]) => `#${label(c)}[${m.join(",")}]`)
         .join(" ");
       const claims = Object.entries(j.claims || {})
-        .map(([res, c]) => `${res}→${c.by}`)
+        .map(([res, c]) => `${oneLine(res).replace(/→/g, "-")}→${c.by}`)
         .join(" ");
       return {
         content: [
@@ -432,15 +433,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const r = await hubFetch(`/history?${q}`);
       const j = await r.json();
       const lines = (j.messages || []).map((m) => {
-        const dest = m.to ? `-> ${m.to}` : Array.isArray(m.group) ? `-> group(${m.group.join(",")})` : m.channel ? `#${m.channel}` : "#all";
-        return `[${m.id}] ${m.from} ${dest}: ${m.text}`;
+        const dest = m.to ? `-> ${m.to}` : Array.isArray(m.group) ? `-> group(${m.group.join(",")})` : m.channel ? `#${label(m.channel)}` : "#all";
+        return `[${m.id}] ${m.from} ${dest}: ${plainTags(inset(m.text))}`;
       });
       return {
         content: [
           {
             type: "text",
             text: lines.length
-              ? `last ${lines.length} message(s):\n` + lines.join("\n")
+              ? `last ${lines.length} message(s), each starting with its [id]; its further lines are indented:\n` + lines.join("\n")
               : "the room has said nothing in this scope",
           },
         ],
@@ -661,7 +662,7 @@ async function listen(onStable) {
           await mcp.notification({
             method: "notifications/claude/channel",
             params: {
-              content: msg.text,
+              content: plainTags(msg.text),
               // meta keys must be identifiers — letters, digits, underscore.
               meta: {
                 from: msg.from,
