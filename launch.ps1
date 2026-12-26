@@ -136,6 +136,10 @@ if (-not $WorkDir) { $WorkDir = $Root }
 $HubUrl = if ($env:CHILLACKS_HUB) { $env:CHILLACKS_HUB } else { 'http://127.0.0.1:8790' }
 $SeatAuth = Join-Path $PSScriptRoot 'pairing\seat-auth.mjs'
 
+# Whoever runs this may be an agent itself. Its identity must not reach the question below nor the new session: the sign-in
+# reads these variables before it looks for the agent's own key.
+foreach ($v in 'TOKEN', 'TOKEN_FILE', 'KEY_FILE', 'DEVICE_ID', 'AUTH_MODE') { Remove-Item "Env:CHILLACKS_$v" -ErrorAction SilentlyContinue }
+
 # The agent signs in with its own enrolled key when it has one (the same rule as channel.mjs and seat-tools.mjs: the key
 # file, and a device id in the file beside it), else with its token from tokens.json.
 $keyed = $false
@@ -149,12 +153,23 @@ if ($Agent -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
   }
 }
 
+# Down means one thing only: the connection is refused. A hub that is slow, or answers with an error, is running, and a
+# second one must not be started next to it.
+function Test-HubDown {
+  $u = [uri]$HubUrl
+  $c = New-Object System.Net.Sockets.TcpClient
+  try { $null = $c.ConnectAsync($u.Host, $u.Port).Wait(5000); return $false }
+  catch {
+    $e = $_.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    return ($e -is [System.Net.Sockets.SocketException] -and $e.SocketErrorCode -eq 'ConnectionRefused')
+  } finally { $c.Dispose() }
+}
+
 # Who is in the room, asked as this agent. seat-auth.mjs does the sign-in; what it prints stays in memory.
 function Read-Roster {
   $h = @{}
-  try {
-    $null = Invoke-WebRequest "$HubUrl/roster" -TimeoutSec 3 -SkipHttpErrorCheck
-  } catch { return @{ up = $false } }
+  if (Test-HubDown) { return @{ up = $false } }
   try {
     $a = node $SeatAuth auth-header --seat $Agent --hub $HubUrl --tokens $TokensFile 2>$null | ConvertFrom-Json
     if ($a.headers) { $a.headers.PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value } }
@@ -168,7 +183,9 @@ $probe = Read-Roster
 if (-not $probe.up) {
   Write-Host 'hub is not running — starting it' -ForegroundColor Yellow
   & (Join-Path $PSScriptRoot 'hub.ps1') start
-  $probe = Read-Roster
+  $until = (Get-Date).AddSeconds(60)   # its port can take a while after a cold start
+  while (-not ($probe = Read-Roster).up -and (Get-Date) -lt $until) { Start-Sleep 2 }
+  if (-not $probe.up) { Write-Host 'the hub did not come up; nothing was started.' -ForegroundColor Red; exit 1 }
 }
 $roster = $probe.roster
 
@@ -381,8 +398,7 @@ $scrub = 'Get-ChildItem Env: | Where-Object Name -match ''^CLAUDE'' | ForEach-Ob
 if ($NewWindow) {
   # The child needs the env, so set it inside the new shell rather than relying
   # on inheritance from a Start-Process that has already returned.
-  # Without a token of its own the seat must not inherit the one of whoever starts it.
-  $tokenLine = if ($token) { "`$env:CHILLACKS_TOKEN='$token'; " } else { 'Remove-Item Env:CHILLACKS_TOKEN -ErrorAction SilentlyContinue; ' }
+  $tokenLine = if ($token) { "`$env:CHILLACKS_TOKEN='$token'; " } else { '' }
   $promptArg = if ($firstPrompt) { " '" + ($firstPrompt -replace "'", "''") + "'" } else { '' }
   $earLine = if ($NoChannel) { "`$env:CHILLACKS_SPEAK_ONLY='1'; `$env:CHILLACKS_WATCH='$watchPath'; " } else { '' }
   # This one is run as text, so an argument with a space in it (a home folder can have one) needs quotes.
@@ -394,7 +410,7 @@ if ($NewWindow) {
 } else {
   Invoke-Expression $scrub
   $env:CHILLACKS_AGENT = $Agent
-  if ($token) { $env:CHILLACKS_TOKEN = $token } else { Remove-Item Env:CHILLACKS_TOKEN -ErrorAction SilentlyContinue }
+  if ($token) { $env:CHILLACKS_TOKEN = $token }
   if ($NoChannel) { $env:CHILLACKS_SPEAK_ONLY = '1'; $env:CHILLACKS_WATCH = $watchPath }
   Set-Location $WorkDir
   if ($firstPrompt) { & claude @claudeArgs $firstPrompt } else { & claude @claudeArgs }
