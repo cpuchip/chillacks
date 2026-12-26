@@ -9,6 +9,7 @@
  *   - the archive still checks clean with the new records in it
  *   - the roster shows each lease's box, cap and expiry, and each box's sum
  *   - the budget file is read live, and an unreadable one keeps the last good table
+ *   - the limits per claim, an approval, and an overdue lease until somebody releases it
  */
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -223,6 +224,35 @@ fs.writeFileSync(BUDGETS_FILE, "{ not json");
 await settle(600);
 const ro2 = await get("/roster");
 check("an unreadable budget file keeps the last good table", ro2.budgets?.boxa?.budget_gib === 32, JSON.stringify(ro2.budgets));
+
+// ── limits per claim, an approval, and a lease that ran out ────────────────
+fs.writeFileSync(BUDGETS_FILE, JSON.stringify({ ...BUDGETS, boxa: { ...BUDGETS.boxa, mem_gib: 32 }, boxs: { mem_gib: 80, route: B, each: { minutes: 180, cap_gib: 40 }, until_released: true } }));
+await settle(600);
+const long = await post(A, "/claim", { resource: "alice-long", box: "boxs", cap_gib: 8, minutes: 600 });
+check("over the limit per claim is refused with a route", long.ok === false && long.code === "over_limit" && !!long.route, JSON.stringify(long));
+const okd = await post(A, "/claim", { resource: "alice-long", box: "boxs", cap_gib: 8, minutes: 600, approved: "#77" });
+check("the same claim with its approval is granted", okd.ok === true && archived().at(-1).approved === "#77" && /approved: #77/.test(archived().at(-1).text), JSON.stringify([okd, archived().at(-1)]));
+const brief = await post(A, "/claim", { resource: "alice-brief", box: "boxs", cap_gib: 30, minutes: 0.01 });
+await settle(1200);
+const over = (await get("/roster"));
+check("a lease that ran out stays on the roster as overdue, and counts",
+  brief.ok === true && over.claims?.["alice-brief"]?.overdue === true && over.budgets.boxs.in_use_gib === 38, JSON.stringify([over.claims, over.budgets]));
+check("the roster shows the approval", over.claims?.["alice-long"]?.approved === "#77", JSON.stringify(over.claims));
+for (const s of streams) s.abort();
+hub.kill();
+await settle(400);
+hub = startHub();
+await waitUp(hub);
+check("it still counts after a restart", (await get("/roster")).budgets.boxs.in_use_gib === 38, JSON.stringify((await get("/roster")).budgets));
+const strange = await post(C, "/claim", { resource: "alice-brief", release: true });
+check("a third seat cannot release it (403)", strange.status === 403, JSON.stringify(strange));
+const looked = await post(B, "/claim", { resource: "alice-brief", release: true });
+check("whoever keeps the box releases it", looked.ok === true && looked.of === A && (await get("/roster")).budgets.boxs.in_use_gib === 8, JSON.stringify(looked));
+hub.kill();
+await settle(400);
+hub = startHub();
+await waitUp(hub);
+check("and it stays released after a restart", (await get("/roster")).budgets.boxs.in_use_gib === 8, JSON.stringify((await get("/roster")).budgets));
 
 // ── R1 (threadchip #8842): a grant the archive did not take is refused ─────
 // A grant that is applied but not recorded is forgotten at the next start, and

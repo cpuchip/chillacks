@@ -230,5 +230,130 @@ function claim(L, from, req, now = T0) {
   check("a replayed ledger refuses what the live one would (8+9 > 16)", after.ok === false && after.code === "over_budget");
 }
 
-console.log(fails ? `\n${fails} FAILURE(S)` : "\nALL GREEN — ledger: budgets, leases, refusals, replay.");
+// ── a box that seats use without asking: limits per claim, blocked times, and a lease that ran out ──
+const SELF = {
+  boxs: { mem_gib: 80, max_minutes: 1440, route: "keeper", each: { minutes: 180, cap_gib: 40 }, blocked: ["03:25-05:10", "23:30-00:30"], until_released: true },
+  boxa: BUDGETS.boxa,
+};
+const NOON = Date.parse("2026-10-16T12:00:00Z");
+const at = (hhmm) => Date.parse(`2026-10-16T${hhmm}:00Z`);
+const job = (cap_gib, minutes, more = {}) => ({ resource: "ann-job", box: "boxs", cap_gib, minutes, ...more });
+{
+  const L = newLedger(SELF, { foreman: FOREMAN });
+  const long = claim(L, "ann", job(8, 181), NOON);
+  check("each.minutes: 181 of 180 is refused and goes to the foreman", !long.ok && long.code === "over_limit" && long.route === FOREMAN, JSON.stringify(long));
+  const big = claim(L, "ann", job(41, 60), NOON);
+  check("each.cap_gib: 41 of 40 is refused", !big.ok && big.code === "over_limit", JSON.stringify(big));
+  check("exactly both limits is granted", claim(L, "ann", job(40, 180), NOON).ok);
+  const more = claim(L, "ann", job(40, 61), NOON + min(120));
+  check("a renewal counts from the first start: 61 at minute 120 is refused, and says 60 are left", !more.ok && more.code === "over_limit" && /60 /.test(more.reason), JSON.stringify(more));
+  check("60 at minute 120 is granted", claim(L, "ann", job(40, 60), NOON + min(120)).ok);
+  const bare = claim(L, "ann", { resource: "ann-job" }, NOON + min(130));
+  check("the short form gets no more time either", !bare.ok && bare.code === "over_limit", JSON.stringify(bare));
+  const yes = claim(L, "ann", job(40, 600, { approved: "#123" }), NOON + min(120));
+  check("a claim that names its approval passes the limits, and the record keeps the word", yes.ok && yes.record.approved === "#123", JSON.stringify(yes));
+  check("the roster shows it", view(L, NOON + min(121)).leases["ann-job"].approved === "#123");
+  check("its short renewal keeps it", claim(L, "ann", { resource: "ann-job" }, NOON + min(200)).ok);
+  const said = claim(L, "ann", job(40, 600), NOON + min(200));
+  check("a full renewal has to name it again", !said.ok && said.code === "over_limit", JSON.stringify(said));
+  for (const approved of ["", "  ", 7, true, {}, "x".repeat(201)]) {
+    const d = claim(L, "bob", { resource: "bob-job", box: "boxs", cap_gib: 1, minutes: 600, approved }, NOON);
+    check(`an approval that says nothing is refused (${JSON.stringify(approved).slice(0, 12)})`, !d.ok && d.code === "bad_approved", JSON.stringify(d));
+  }
+  const over = claim(L, "bob", { resource: "bob-job", box: "boxs", cap_gib: 41, minutes: 60, approved: "#124" }, NOON + min(201));
+  check("an approval does not get past the budget (40+41 > 80)", !over.ok && over.code === "over_budget", JSON.stringify(over));
+  const max = claim(L, "bob", { resource: "bob-job", box: "boxs", cap_gib: 1, minutes: 1441, approved: "#124" }, NOON);
+  check("nor past max_minutes", !max.ok && max.code === "bad_minutes", JSON.stringify(max));
+}
+{
+  for (const [from, minutes, ok] of [["01:30", 180, false], ["01:30", 115, true], ["01:30", 116, false], ["04:00", 5, false], ["05:09", 1, false], ["05:10", 180, true],
+    ["22:00", 90, true], ["22:00", 91, false], ["23:59", 1, false], ["00:10", 5, false], ["00:30", 175, true]]) {
+    const d = claim(newLedger(SELF, { foreman: FOREMAN }), "ann", job(1, minutes), at(from));
+    check(`blocked times: ${minutes} minutes from ${from} ${ok ? "granted" : "refused"}`, ok ? d.ok : d.code === "blocked_time" && d.route === null, JSON.stringify(d));
+  }
+  const d = claim(newLedger(SELF, { foreman: FOREMAN }), "ann", job(1, 180), at("01:30"));
+  check("the refusal says how long would still fit", /115 minutes/.test(d.reason), d.reason);
+  const two = claim(newLedger({ boxs: { ...SELF.boxs, blocked: ["02:30-02:40", "01:45-02:00", "02:10-02:20"] } }, { foreman: FOREMAN }), "ann", job(1, 180), at("01:30"));
+  check("of several blocked times the first one counts, whatever their order", /15 minutes/.test(two.reason), two.reason);
+  check("an approved job may run through a blocked time", claim(newLedger(SELF, { foreman: FOREMAN }), "ann", job(1, 180, { approved: "T1" }), at("01:30")).ok);
+}
+{
+  const L = newLedger(SELF, { foreman: FOREMAN });
+  claim(L, "ann", job(40, 30), NOON);
+  claim(L, "bob", { resource: "bob-card", box: "boxs", cap_gib: 0, minutes: 30 }, NOON);
+  claim(L, "bob", { resource: "bob-old", box: "boxa", cap_gib: 5, minutes: 30 }, NOON);
+  const later = NOON + min(31);
+  check("until_released: sweep drops the others and leaves the overdue job", JSON.stringify(sweep(L, later).map((g) => g.resource).sort()) === '["bob-card","bob-old"]');
+  const v = view(L, later);
+  check("a lease that ran out still counts", v.boxes.boxs.in_use_gib === 40 && v.boxes.boxs.free_gib === 40, JSON.stringify(v.boxes.boxs));
+  check("and is shown as overdue", v.leases["ann-job"]?.overdue === true, JSON.stringify(v.leases));
+  const cat = claim(L, "cat", { resource: "cat-job", box: "boxs", cap_gib: 40, minutes: 10 }, later);
+  const dan = claim(L, "dan", { resource: "dan-job", box: "boxs", cap_gib: 1, minutes: 10 }, later);
+  check("a job that fits beside it is granted, the next one is refused", cat.ok && dan.code === "over_budget", JSON.stringify([cat, dan]));
+  check("the refusal names the overdue one", dan.holders?.find((h) => h.resource === "ann-job")?.overdue === true && /overdue/.test(dan.reason), JSON.stringify(dan));
+  const same = claim(L, "dan", job(1, 10), later);
+  check("its name is still taken", same.code === "held" && same.held_by === "ann", JSON.stringify(same));
+  check("a stranger cannot release it", claim(L, "dan", { resource: "ann-job", release: true }, later).code === "not_holder");
+  check("the keeper cannot release a job whose time is not up", claim(L, "keeper", { resource: "cat-job", release: true }, later).code === "not_holder");
+  const log = [];
+  const rel = decide(L, { from: "keeper", resource: "ann-job", release: true }, later);
+  check("the keeper releases it after a look", rel.ok === true && rel.record.of === "ann", JSON.stringify(rel));
+  apply(L, rel.record);
+  check("and the room is back", view(L, later).boxes.boxs.in_use_gib === 40 && !view(L, later).leases["ann-job"], JSON.stringify(view(L, later)));
+  claim(L, "ann", job(1, 10), later);
+  const f = claim(L, "foreman", { resource: "ann-job", release: true }, later + min(11));
+  check("the foreman may do it too", f.ok && f.record.of === "ann", JSON.stringify(f));
+}
+{
+  const L = newLedger(SELF, { foreman: FOREMAN });
+  claim(L, "ann", job(8, 170), NOON);
+  const d = claim(L, "ann", job(8, 10), NOON + min(175));
+  check("an overdue job renews only inside its limit (10 at minute 175 of 180)", !d.ok && d.code === "over_limit", JSON.stringify(d));
+  check("5 more minutes are inside", claim(L, "ann", job(8, 5), NOON + min(175)).ok);
+  check("the holder releases its own overdue job", claim(L, "ann", { resource: "ann-job", release: true }, NOON + min(190)).ok && !view(L, NOON + min(190)).leases["ann-job"]);
+}
+{
+  // the ledger is rebuilt from the archive: an overdue job must come back, and old records from before the rule must not
+  const old = { kind: "claim", from: "ann", resource: "ann-old", box: "boxs", cap_gib: 30, minutes: 10, since: new Date(NOON).toISOString(), expires: new Date(NOON + min(10)).toISOString() };
+  const L = newLedger(SELF, { foreman: FOREMAN });
+  const a = claim(L, "ann", job(20, 10), NOON), b = claim(L, "bob", { resource: "bob-job", box: "boxs", cap_gib: 9, minutes: 10 }, NOON);
+  const rel = claim(L, "keeper", { resource: "bob-job", release: true }, NOON + min(20));
+  const R = replay(SELF, JSON.parse(JSON.stringify([old, a.record, b.record, rel.record])), { foreman: FOREMAN });
+  sweep(R, NOON + min(60));
+  check("replay: the overdue job is back, the released one and the one from before the rule are not",
+    JSON.stringify(Object.keys(view(R, NOON + min(60)).leases)) === '["ann-job"]' && view(R, NOON + min(60)).boxes.boxs.in_use_gib === 20, JSON.stringify(view(R, NOON + min(60))));
+}
+{
+  const L = newLedger(SELF, { foreman: FOREMAN });
+  claim(L, "ann", job(40, 60), NOON);
+  const less = claim(L, "ann", job(30, 60), NOON + min(1));
+  check("the same name with less memory is refused: a second job, or a renewal that hides some", !less.ok && less.code === "cap_lowered", JSON.stringify(less));
+  const away = claim(L, "ann", { ...job(8, 60), box: "boxa", cap_gib: 40 }, NOON + min(1));
+  const away2 = claim(L, "ann", { resource: "ann-job", box: "boxa", cap_gib: 12, minutes: 60 }, NOON + min(1));
+  check("nor can the same name move to another box", !away.ok && !away2.ok && away2.code === "cap_lowered", JSON.stringify([away, away2]));
+  check("and nothing changed", view(L, NOON + min(1)).boxes.boxs.in_use_gib === 40);
+  check("released first, it may be less", claim(L, "ann", { resource: "ann-job", release: true }, NOON + min(2)).ok && claim(L, "ann", job(30, 60), NOON + min(2)).ok);
+  L.budgets = { ...SELF, boxs: { ...SELF.boxs, closed: "storm" } };
+  const v = view(L, NOON + min(3)).boxes.boxs;
+  check("a closed box still shows what runs there", v.closed === "storm" && v.in_use_gib === 30, JSON.stringify(v));
+}
+{
+  const L = newLedger({ boxs: SELF.boxs, boxa: { ...SELF.boxs, blocked: [] } }, { foreman: FOREMAN });
+  claim(L, "ann", job(20, 60), NOON);
+  const d = claim(L, "ann", job(20, 60, { box: "boxa" }), NOON + min(1));
+  claim(L, "bob", { resource: "bob-port" }, NOON);
+  check("a short claim may become one that counts", claim(L, "bob", { resource: "bob-port", box: "boxa", cap_gib: 4, minutes: 5 }, NOON + min(1)).ok);
+  check("not even with the same memory", !d.ok && d.code === "cap_lowered" && view(L, NOON + min(1)).boxes.boxs.in_use_gib === 20, JSON.stringify(d));
+}
+{
+  for (const [label, bad] of [["blocked is not a list", { blocked: "03:25-05:10" }], ["a time that is none", { blocked: ["25:00-26:00"] }], ["half a time", { blocked: ["03:25"] }],
+    ["a time as a number", { blocked: [325] }], ["an empty stretch", { blocked: ["03:25-03:25"] }], ["each is not an object", { each: 180 }], ["each.minutes as text", { each: { minutes: "180" } }],
+    ["each.minutes 0", { each: { minutes: 0 } }], ["each.cap_gib below 0", { each: { cap_gib: -1 } }], ["a name in each nobody knows", { each: { minute: 180 } }], ["until_released as text", { until_released: "yes" }]]) {
+    const L = newLedger({ boxs: { ...SELF.boxs, ...bad } }, { foreman: FOREMAN });
+    const d = claim(L, "ann", job(1, 5, { approved: "T1" }), NOON);
+    check(`a rule that cannot be read refuses the box: ${label}`, !d.ok && d.code === "bad_budget" && !!view(L, NOON).boxes.boxs.invalid, JSON.stringify(d));
+  }
+}
+
+console.log(fails ? `\n${fails} FAILURE(S)` : "\nALL GREEN — ledger: budgets, leases, limits per claim, refusals, replay.");
 process.exit(fails ? 1 : 0);

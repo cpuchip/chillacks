@@ -38,6 +38,7 @@ Order of work, each step held before the next starts:
 | `box` | optional | the box whose budget the claim counts against |
 | `cap_gib` | with `box` | the job's memory cap in GiB, a number, 0 or more |
 | `minutes` | with `box` | expected minutes; the lease ends then unless renewed |
+| `approved` | optional | who said yes to this job and where, up to 200 characters; passes the limits per claim |
 
 The **old shape** (`resource` alone) stays what it is today: an exclusive 15-minute lease, no box,
 no cap. Every running shim sends it until its session restarts, so the hub must keep accepting it.
@@ -57,7 +58,11 @@ The hub sweeps expired leases, then decides, in this order:
 | `box_closed` | the box's row is closed (no monitor yet), with the row's reason | the row's route |
 | `cap_required`, `bad_cap` | budgeted, cap missing, not a number, or negative | the row's route |
 | `minutes_required`, `bad_minutes` | budgeted, minutes missing, 0 or less, or over the row's `max_minutes` | the row's route |
+| `bad_approved` | `approved` is there and is not 1 to 200 characters | none |
+| `over_limit` | over the row's `each`, without an approval; says how many minutes are left | the foreman |
+| `blocked_time` | reaches into one of the row's `blocked` times, without an approval; says how long would fit | none |
 | `held` | someone else holds a live lease on the resource; carries `held_by`, `since`, `expires` | none |
+| `cap_lowered` | your own lease under this name has more memory, or is on another box | none |
 | `over_budget` | live caps on the box + this cap > the budget; carries `in_use_gib`, `asked_gib`, `budget_gib`, `holders` | none |
 
 Otherwise the claim is granted. A **renewal** (the holder claiming again) keeps `since`, sets
@@ -107,6 +112,32 @@ same card differently would otherwise both hold it.
 A job that runs on the host rather than in a container is claimed the same way, as
 `host:<seat>:<name>` with `cap_gib` set to its expected peak, so the budget counts it. The ledger
 treats it like any other resource; the name only tells a reader where to look.
+
+### Limits per claim
+
+A row can carry three more rules, for a box that seats use without asking anybody first. A row without them works as before.
+
+```json
+"boxa": { "mem_gib": 80, "max_minutes": 1440, "route": "boxa-steward",
+          "each": { "minutes": 180, "cap_gib": 40 }, "blocked": ["03:25-05:10"], "until_released": true }
+```
+
+- `each` is the most one claim gets. The minutes count from the lease's first start, so renewing does not add to them.
+- `blocked` lists daily times in UTC; no claim may reach into one. `23:30-00:30` goes past midnight.
+- `until_released`: a lease with a cap above 0 whose time is up keeps its name and keeps counting, and the roster shows it as
+  `overdue`. The hub cannot see whether the job has ended, and lending its memory again would be a guess. The holder releases it, or
+  after a look at the box its `route` or the foreman does; neither can release a lease whose time is not up. The rule is written into
+  the grant, so it holds after a restart, and leases granted before the row had the rule still end by the clock.
+
+A claim that needs more names its approval: `approved: "#1234"`. It then passes `each` and `blocked`, never the budget, `max_minutes` or
+a closed box. The hub does not check the approval; it writes it into the record and onto the roster, where a wrong one can be seen. A
+short renewal keeps it, a full one has to name it again.
+
+On every box, a holder that claims its own name again with less memory, or for another box, is refused (`cap_lowered`): either it is a
+second job under the same name, or the first job's memory would drop out of the sum. And a closed box shows `in_use_gib` while leases
+still count there.
+
+A row in which one of these rules cannot be read refuses every claim (`bad_budget`), approvals included.
 
 ### Persistence: the archive is the record
 
