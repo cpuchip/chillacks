@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Launch a Claude Code session joined to the chillacks room.
 
@@ -142,16 +142,16 @@ foreach ($v in 'TOKEN', 'TOKEN_FILE', 'KEY_FILE', 'DEVICE_ID', 'AUTH_MODE') { Re
 
 # The agent signs in with its own enrolled key when it has one (the same rule as channel.mjs and seat-tools.mjs: the key
 # file, and a device id in the file beside it), else with its token from tokens.json.
-$keyed = $false
-if ($Agent -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
-  $keyFile = Join-Path $HOME ".stewards/keys/$Agent.pem"
-  if ((Test-Path -LiteralPath $keyFile) -and (Test-Path -LiteralPath "$keyFile.json")) {
-    try {
-      $m = Get-Content -LiteralPath "$keyFile.json" -Raw | ConvertFrom-Json
-      $keyed = [bool]($m.apps.chillacks.device_id -or $m.device_id)
-    } catch { }
-  }
+function Test-SeatKeyed([string]$Name) {
+  if ($Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { return $false }
+  $kf = Join-Path $HOME ".stewards/keys/$Name.pem"
+  if (-not ((Test-Path -LiteralPath $kf) -and (Test-Path -LiteralPath "$kf.json"))) { return $false }
+  try {
+    $m = Get-Content -LiteralPath "$kf.json" -Raw | ConvertFrom-Json
+    return [bool]($m.apps.chillacks.device_id -or $m.device_id)
+  } catch { return $false }
 }
+$keyed = Test-SeatKeyed $Agent
 
 # Down means one thing only: the connection is refused. A hub that is slow, or answers with an error, is running, and a
 # second one must not be started next to it.
@@ -214,69 +214,137 @@ if (Test-Path $TokensFile) {
 }
 
 if (-not $token -and -not $keyed) {
+  $managed = Join-Path (Split-Path $TokensFile -Parent) 'tokens.managed'
   if ($Mint -and $DryRun) {
-    Write-Host "dry run: would mint '$Agent'$(if ($Charter) { " with charter $Charter" }) and launch; nothing minted." -ForegroundColor Yellow
-    $token = 'dry-run'
-  } elseif ($Mint) {
-    Write-Host "minting a token for '$Agent'" -ForegroundColor Cyan
-    $managed = Join-Path (Split-Path $TokensFile -Parent) 'tokens.managed'
     if (Test-Path $managed) {
-      # tokens.json is a PROJECTION of the roster (house.roster, 2026-09-25): minting is a
-      # roster act, and tokens.mjs refuses by design. Mint through roster.py, which inserts
-      # the seat row and re-renders tokens.json (the hub reloads it live). An existing active
-      # row with no rendered token is drift: render alone repairs it.
-      $roster = $env:BRAIN_CLIENT_ROSTER
-      if (-not $roster) { $roster = Join-Path $PSScriptRoot '..\..\projects-internal\brain-client\server\roster.py' }
-      if (-not (Test-Path $roster)) {
-        Write-Host "tokens.json is roster-managed but roster.py was not found at $roster" -ForegroundColor Red
-        Write-Host '  set BRAIN_CLIENT_ROSTER to the path of brain-client/server/roster.py'
+      Write-Host "dry run: would add '$Agent' to the roster (--no-token)$(if ($Charter) { " with charter $Charter" }) and enrol its own key via hub_tokens.py once; nothing minted." -ForegroundColor Yellow
+      $keyed = $true
+    } else {
+      Write-Host "dry run: would mint '$Agent'$(if ($Charter) { " with charter $Charter" }) and launch; nothing minted." -ForegroundColor Yellow
+      $token = 'dry-run'
+    }
+  } elseif ($Mint) {
+    if (Test-Path $managed) {
+      # Roster-managed box: new seats sign in by their own key, never a long-lived token in tokens.json.
+      # Add the row with --no-token, then enrol its key through hub_tokens.py once (short-lived voucher
+      # removed and proven refused right after enrolment).
+      Write-Host "enrolling a key for '$Agent'" -ForegroundColor Cyan
+      if ($Charter -and -not (Test-Path $Charter)) {
+        Write-Host "charter file not found: $Charter" -ForegroundColor Red
         exit 1
       }
-      $box = $env:CHILLACKS_BOX; if (-not $box) { $box = $env:COMPUTERNAME.ToLower() }
-      $note = "minted by launch.ps1 -Mint on $box, $(Get-Date -Format 'yyyy-MM-dd')"
-      $mintArgs = @('add-seat', $Agent, '--box', $box, '--notes', $note)
-      if ($Charter) {
-        if (-not (Test-Path $Charter)) { Write-Host "charter file not found: $Charter" -ForegroundColor Red; exit 1 }
-        $mintArgs += @('--charter-file', (Resolve-Path $Charter).Path)
+      $rosterScript = $env:BRAIN_CLIENT_ROSTER
+      if (-not $rosterScript) { $rosterScript = Join-Path $PSScriptRoot '..\..\projects-internal\brain-client\server\roster.py' }
+      $hubTokensScript = $env:BRAIN_CLIENT_HUB_TOKENS
+      if (-not $hubTokensScript) { $hubTokensScript = Join-Path (Split-Path $rosterScript -Parent) 'hub_tokens.py' }
+      $enrollScript = $env:CHILLACKS_ENROLL_SCRIPT
+      if (-not $enrollScript) { $enrollScript = Join-Path $HOME '.stewards\bin\enroll-seat-key.mjs' }
+      foreach ($reqPath in @(
+        @{ Path = $rosterScript; Env = 'BRAIN_CLIENT_ROSTER'; Label = 'roster.py' },
+        @{ Path = $hubTokensScript; Env = 'BRAIN_CLIENT_HUB_TOKENS'; Label = 'hub_tokens.py' },
+        @{ Path = $enrollScript; Env = 'CHILLACKS_ENROLL_SCRIPT'; Label = 'enroll-seat-key.mjs' }
+      )) {
+        if (-not (Test-Path $reqPath.Path)) {
+          Write-Host "tokens.json is roster-managed but $($reqPath.Label) was not found at $($reqPath.Path)" -ForegroundColor Red
+          Write-Host "  set $($reqPath.Env), or enrol a key with hub_tokens.py once $Agent -- node enroll-seat-key.mjs $Agent"
+          exit 1
+        }
       }
-      python $roster @mintArgs 2>&1 | ForEach-Object { Write-Host "  $_" }
+
+      $seatStateOut = & python $rosterScript seat-state $Agent 2>&1
       if ($LASTEXITCODE -ne 0) {
-        Write-Host "  add-seat did not insert (an active row named '$Agent' may already exist); rendering the roster instead" -ForegroundColor Yellow
-        python $roster render 2>&1 | ForEach-Object { Write-Host "  $_" }
+        $seatStateOut | ForEach-Object { Write-Host "  $_" }
+        Write-Host "roster seat-state failed for '$Agent'." -ForegroundColor Red
+        exit 1
+      }
+      $seatState = (($seatStateOut | Select-Object -First 1) -as [string]).Trim()
+      if ($seatState -notin @('missing', 'no-token', 'has-token')) {
+        Write-Host "unexpected roster seat-state for '$Agent': $seatState" -ForegroundColor Red
+        exit 1
+      }
+
+      if ($seatState -eq 'missing') {
+        $box = $env:CHILLACKS_BOX; if (-not $box) { $box = $env:COMPUTERNAME.ToLower() }
+        $note = "minted by launch.ps1 -Mint on $box, $(Get-Date -Format 'yyyy-MM-dd')"
+        $mintArgs = @('add-seat', $Agent, '--no-token', '--box', $box, '--notes', $note)
+        if ($Charter) { $mintArgs += @('--charter-file', (Resolve-Path $Charter).Path) }
+        python $rosterScript @mintArgs 2>&1 | ForEach-Object { Write-Host "  $_" }
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "roster add-seat --no-token failed for '$Agent'." -ForegroundColor Red
+          exit 1
+        }
+        $seatState = 'no-token'
+      } else {
+        Write-Host "  '$Agent' is already in the roster ($seatState)"
+      }
+
+      if ($seatState -eq 'has-token') {
+        node $enrollScript $Agent 2>&1 | ForEach-Object { Write-Host "  $_" }
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "key enrolment failed for '$Agent'." -ForegroundColor Red
+          exit 1
+        }
+        Write-Host "  note: '$Agent' still has a legacy token in the roster; drop it with hub_tokens.py drop $Agent once listening by key" -ForegroundColor Yellow
+      } else {
+        python $hubTokensScript once $Agent '--' node $enrollScript $Agent 2>&1 | ForEach-Object { Write-Host "  $_" }
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "key enrolment via hub_tokens.py once failed for '$Agent'." -ForegroundColor Red
+          exit 1
+        }
+      }
+
+      $keyed = Test-SeatKeyed $Agent
+      if (-not $keyed) {
+        Write-Host "no enrolled key found for '$Agent' after enrolment." -ForegroundColor Red
+        exit 1
+      }
+
+      $known = $false
+      foreach ($i in 1..8) {
+        $check = Read-Roster
+        if ($check.roster) { $known = $true; break }
+        Start-Sleep -Milliseconds 250
+      }
+      if ($known) {
+        Write-Host "enrolled - the hub accepted '$Agent''s key, no restart needed." -ForegroundColor Green
+      } else {
+        Write-Host "enrolled, but the hub did not accept '$Agent''s key yet." -ForegroundColor Yellow
+        if (-not (Confirm-Risky 'launch anyway? (y/N)')) { exit 1 }
       }
     } else {
+      Write-Host "minting a token for '$Agent'" -ForegroundColor Cyan
       Push-Location $PSScriptRoot
       node tokens.mjs add $Agent | Out-Null   # value not echoed; we read it back
       Pop-Location
-    }
-    $tokens = Get-Content $TokensFile -Raw | ConvertFrom-Json
-    $prop = $tokens.PSObject.Properties[$Agent]
-    if (-not $prop) {
-      Write-Host "no token for '$Agent' after minting; the roster did not render it." -ForegroundColor Red
-      exit 1
-    }
-    $token = $prop.Value
-
-    # The hub watches the tokens file, so it should already know. Don't assume —
-    # ask it, using the token itself. A hub that has it answers; one that hasn't
-    # reloaded returns 401, and then a restart is genuinely required.
-    $known = $false
-    foreach ($i in 1..8) {
-      Start-Sleep -Milliseconds 250
-      try {
-        $null = Invoke-RestMethod 'http://127.0.0.1:8790/roster' `
-                  -Headers @{ 'x-chillacks-token' = $token } -TimeoutSec 3
-        $known = $true; break
-      } catch {
-        if ($_.Exception.Response.StatusCode.value__ -ne 401) { $known = $true; break }
+      $tokens = Get-Content $TokensFile -Raw | ConvertFrom-Json
+      $prop = $tokens.PSObject.Properties[$Agent]
+      if (-not $prop) {
+        Write-Host "no token for '$Agent' after minting." -ForegroundColor Red
+        exit 1
       }
-    }
-    if ($known) {
-      Write-Host "minted — the hub picked it up live, no restart needed." -ForegroundColor Green
-    } else {
-      Write-Host 'minted, but the hub has not loaded it (still answering 401).' -ForegroundColor Yellow
-      Write-Host '  run:  .\hub.ps1 restart     then launch again'
-      if (-not (Confirm-Risky 'launch anyway? (y/N)')) { exit 1 }
+      $token = $prop.Value
+
+      # The hub watches the tokens file, so it should already know. Don't assume —
+      # ask it, using the token itself. A hub that has it answers; one that hasn't
+      # reloaded returns 401, and then a restart is genuinely required.
+      $known = $false
+      foreach ($i in 1..8) {
+        Start-Sleep -Milliseconds 250
+        try {
+          $null = Invoke-RestMethod "$HubUrl/roster" `
+                    -Headers @{ 'x-chillacks-token' = $token } -TimeoutSec 3
+          $known = $true; break
+        } catch {
+          if ($_.Exception.Response.StatusCode.value__ -ne 401) { $known = $true; break }
+        }
+      }
+      if ($known) {
+        Write-Host "minted — the hub picked it up live, no restart needed." -ForegroundColor Green
+      } else {
+        Write-Host 'minted, but the hub has not loaded it (still answering 401).' -ForegroundColor Yellow
+        Write-Host '  run:  .\hub.ps1 restart     then launch again'
+        if (-not (Confirm-Risky 'launch anyway? (y/N)')) { exit 1 }
+      }
     }
   } elseif (Test-Path $TokensFile) {
     $known = $tokens.PSObject.Properties.Name -join ', '
@@ -329,9 +397,14 @@ if ($Fork) { $claudeArgs += '--fork-session'; $resumeNote += ', forked into a ne
 $firstPrompt = $null
 if (($Mint -and -not $NoBrief) -or $Brief) {
   $box = $env:CHILLACKS_BOX; if (-not $box) { $box = $env:COMPUTERNAME.ToLower() }
+  $idNote = if ($keyed -and -not $token) {
+    "Your identity in chillacks is already '$Agent' (the channel signs in with your enrolled key; never print keys or tokens anywhere)."
+  } else {
+    "Your identity in chillacks is already '$Agent' (the channel derives it from your token; never paste a token anywhere)."
+  }
   $lines = @(
     "You are the seat '$Agent' on box $box, $(if ($Mint) { 'minted today' } else { 'launched' }) $(Get-Date -Format 'yyyy-MM-dd') by Michael through launch.ps1.",
-    "Your identity in chillacks is already '$Agent' (the channel derives it from your token; never paste a token anywhere).",
+    $idNote,
     "Your charter, if one was written, is the 'charter' column of your house.roster row in the record; read it before anything else:",
     "  docker exec -i stewards-oss-pg psql -U stewards -d stewards -X -At -c `"select coalesce(charter, notes, '(no charter yet)') from house.roster where name='$Agent'`"",
     "If it says no charter yet, work only from the brief below and ask workspace-basecamp for a charter.",
