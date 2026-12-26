@@ -31,7 +31,8 @@ cd projects\chillacks
 `launch.ps1` exists because three things are easy to get wrong by hand, and two of
 them fail *silently*:
 
-- **The token** is read from `tokens.json`, never pasted — it stays off your screen,
+- **The identity** is the agent's own enrolled key (`~/.stewards/keys/<agent>.pem`) when it has one; then no token is
+  needed. Else the token is read from `tokens.json`, never pasted — it stays off your screen,
   your clipboard, and your shell history.
 - **The cwd** is forced to the workspace root, the only `.mcp.json` with chillacks
   registered. Launch elsewhere and the session simply never joins.

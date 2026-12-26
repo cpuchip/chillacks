@@ -133,40 +133,50 @@ if (-not $WorkDir) { $WorkDir = $Root }
 # A 401 means the hub is UP and enforcing identity, not that it is missing.
 # Conflating the two sent this down the "start the hub" path and then crashed
 # on the retry — including on the -Mint run that was the way to fix it.
-function Read-Roster($tok) {
-  $h = if ($tok) { @{ 'x-chillacks-token' = $tok } } else { @{} }
-  try {
-    return @{ up = $true; roster = (Invoke-RestMethod 'http://127.0.0.1:8790/roster' -Headers $h -TimeoutSec 3) }
-  } catch {
-    $code = $_.Exception.Response.StatusCode.value__
-    if ($code) { return @{ up = $true; roster = $null; code = $code } }   # answered, just not to us
-    return @{ up = $false }
+$HubUrl = if ($env:CHILLACKS_HUB) { $env:CHILLACKS_HUB } else { 'http://127.0.0.1:8790' }
+$SeatAuth = Join-Path $PSScriptRoot 'pairing\seat-auth.mjs'
+
+# The agent signs in with its own enrolled key when it has one (the same rule as channel.mjs and seat-tools.mjs: the key
+# file, and a device id in the file beside it), else with its token from tokens.json.
+$keyed = $false
+if ($Agent -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
+  $keyFile = Join-Path $HOME ".stewards/keys/$Agent.pem"
+  if ((Test-Path -LiteralPath $keyFile) -and (Test-Path -LiteralPath "$keyFile.json")) {
+    try {
+      $m = Get-Content -LiteralPath "$keyFile.json" -Raw | ConvertFrom-Json
+      $keyed = [bool]($m.apps.chillacks.device_id -or $m.device_id)
+    } catch { }
   }
 }
 
-# Read whatever credential we already have, before minting, so the collision
-# check can actually see the room when identity is on.
-$existing = $null
-if (Test-Path $TokensFile) {
+# Who is in the room, asked as this agent. seat-auth.mjs does the sign-in; what it prints stays in memory.
+function Read-Roster {
+  $h = @{}
   try {
-    $t = Get-Content $TokensFile -Raw | ConvertFrom-Json
-    $p = $t.PSObject.Properties[$Agent]
-    $existing = if ($p) { $p.Value } else { ($t.PSObject.Properties | Select-Object -First 1).Value }
-  } catch { }
+    $null = Invoke-WebRequest "$HubUrl/roster" -TimeoutSec 3 -SkipHttpErrorCheck
+  } catch { return @{ up = $false } }
+  try {
+    $a = node $SeatAuth auth-header --seat $Agent --hub $HubUrl --tokens $TokensFile 2>$null | ConvertFrom-Json
+    if ($a.headers) { $a.headers.PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value } }
+    return @{ up = $true; roster = (Invoke-RestMethod "$HubUrl/roster" -Headers $h -TimeoutSec 5) }
+  } catch {
+    return @{ up = $true; roster = $null; code = $_.Exception.Response.StatusCode.value__ }   # answered, just not to us
+  }
 }
 
-$probe = Read-Roster $existing
+$probe = Read-Roster
 if (-not $probe.up) {
   Write-Host 'hub is not running — starting it' -ForegroundColor Yellow
   & (Join-Path $PSScriptRoot 'hub.ps1') start
-  $probe = Read-Roster $existing
+  $probe = Read-Roster
 }
 $roster = $probe.roster
 
 if (-not $roster) {
-  Write-Host "hub is up and enforcing identity, but no token here can read the room (HTTP $($probe.code))." -ForegroundColor Yellow
-  Write-Host '  Continuing — the name-collision check is skipped, so make sure this agent' -ForegroundColor Yellow
-  Write-Host '  is not already connected somewhere.' -ForegroundColor Yellow
+  Write-Host "The hub is up but does not tell '$Agent' who is in the room$(if ($probe.code) { " (HTTP $($probe.code))" })." -ForegroundColor Yellow
+  Write-Host '  If this agent is already connected somewhere, a second start evicts that session.' -ForegroundColor Yellow
+  # A name minted now cannot be in the room yet.
+  if (-not $Mint -and -not (Confirm-Risky 'start it without knowing? (y/N)')) { exit 1 }
   $roster = [pscustomobject]@{ members = @() }
 }
 
@@ -186,7 +196,7 @@ if (Test-Path $TokensFile) {
   if ($prop) { $token = $prop.Value }
 }
 
-if (-not $token) {
+if (-not $token -and -not $keyed) {
   if ($Mint -and $DryRun) {
     Write-Host "dry run: would mint '$Agent'$(if ($Charter) { " with charter $Charter" }) and launch; nothing minted." -ForegroundColor Yellow
     $token = 'dry-run'
@@ -253,7 +263,7 @@ if (-not $token) {
     }
   } elseif (Test-Path $TokensFile) {
     $known = $tokens.PSObject.Properties.Name -join ', '
-    Write-Host "no token for '$Agent'." -ForegroundColor Red
+    Write-Host "no token for '$Agent', and no enrolled key." -ForegroundColor Red
     Write-Host "  known agents: $known"
     Write-Host "  mint one:     .\launch.ps1 $Agent -Mint"
     exit 1
@@ -326,7 +336,7 @@ if ($NoChannel) {
 Write-Host ''
 Write-Host "agent    $Agent"        -ForegroundColor Cyan
 Write-Host "cwd      $WorkDir"
-Write-Host "identity $(if ($token) { 'token loaded from tokens.json' } else { 'NONE — self-asserted' })"
+Write-Host "identity $(if ($keyed) { "its own key$(if ($token) { ', with the token from tokens.json beside it' })" } elseif ($token) { 'token loaded from tokens.json' } else { 'NONE — self-asserted' })"
 Write-Host "session  $resumeNote"
 if ($seatSettings) { Write-Host "settings $seatSettings (this seat only)" }
 Write-Host "command  claude $($claudeArgs -join ' ')$(if ($firstPrompt) { ' "<first prompt>"' })"
@@ -371,7 +381,8 @@ $scrub = 'Get-ChildItem Env: | Where-Object Name -match ''^CLAUDE'' | ForEach-Ob
 if ($NewWindow) {
   # The child needs the env, so set it inside the new shell rather than relying
   # on inheritance from a Start-Process that has already returned.
-  $tokenLine = if ($token) { "`$env:CHILLACKS_TOKEN='$token'; " } else { '' }
+  # Without a token of its own the seat must not inherit the one of whoever starts it.
+  $tokenLine = if ($token) { "`$env:CHILLACKS_TOKEN='$token'; " } else { 'Remove-Item Env:CHILLACKS_TOKEN -ErrorAction SilentlyContinue; ' }
   $promptArg = if ($firstPrompt) { " '" + ($firstPrompt -replace "'", "''") + "'" } else { '' }
   $earLine = if ($NoChannel) { "`$env:CHILLACKS_SPEAK_ONLY='1'; `$env:CHILLACKS_WATCH='$watchPath'; " } else { '' }
   # This one is run as text, so an argument with a space in it (a home folder can have one) needs quotes.
@@ -383,7 +394,7 @@ if ($NewWindow) {
 } else {
   Invoke-Expression $scrub
   $env:CHILLACKS_AGENT = $Agent
-  if ($token) { $env:CHILLACKS_TOKEN = $token }
+  if ($token) { $env:CHILLACKS_TOKEN = $token } else { Remove-Item Env:CHILLACKS_TOKEN -ErrorAction SilentlyContinue }
   if ($NoChannel) { $env:CHILLACKS_SPEAK_ONLY = '1'; $env:CHILLACKS_WATCH = $watchPath }
   Set-Location $WorkDir
   if ($firstPrompt) { & claude @claudeArgs $firstPrompt } else { & claude @claudeArgs }
