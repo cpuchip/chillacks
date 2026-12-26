@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Launch a Claude Code session joined to the chillacks room.
 
