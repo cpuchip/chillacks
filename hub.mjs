@@ -494,28 +494,39 @@ function loadTokens({ initial = false } = {}) {
     tokenToName = new Map();
     return false;
   }
-  let next = new Map();
-  if (fs.existsSync(TOKENS_FILE)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(TOKENS_FILE, "utf8"));
-      for (const [name, tok] of Object.entries(raw)) {
-        if (typeof tok === "string" && tok.length >= 16) next.set(tok, name);
-      }
-    } catch (e) {
-      if (initial) {
-        console.error(`[chillacks] tokens.json unreadable (${e.message}) — REFUSING to run open`);
-        process.exit(2);
-      }
-      console.error(`[chillacks] ! tokens.json unreadable (${e.message}) — KEEPING the previous set`);
-      return false;
+  if (!fs.existsSync(TOKENS_FILE)) {
+    return false;
+  }
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(TOKENS_FILE, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+  } catch (e) {
+    if (initial) {
+      console.error(`[chillacks] tokens.json unreadable (${e.message}) — REFUSING to run open`);
+      process.exit(2);
     }
+    console.error(`[chillacks] ! tokens.json unreadable (${e.message}) — KEEPING the previous set`);
+    return false;
+  }
+
+  let next = new Map();
+  for (const [name, tok] of Object.entries(raw)) {
+    if (typeof tok === "string" && tok.length >= 16) next.set(tok, name);
   }
 
   if (next.size === 0) {
+    if (Object.keys(raw).length === 0 && !initial && AUTH) {
+      tokenToName = next;
+      console.error(
+        `[chillacks] ! tokens.json is now empty — clearing legacy tokens; REFUSING to disable identity. ` +
+          `Restart the hub deliberately if that is really what you want.`,
+      );
+      return true;
+    }
     if (AUTH) {
       console.error(
-        `[chillacks] ! tokens.json is now empty — REFUSING to disable identity. ` +
-          `Restart the hub deliberately if that is really what you want.`,
+        `[chillacks] ! tokens.json has no valid tokens — KEEPING the previous set.`,
       );
     }
     return false;

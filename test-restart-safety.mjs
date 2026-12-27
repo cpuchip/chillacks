@@ -323,6 +323,126 @@ try {
     if (wp.exitCode === null) wp.kill("SIGKILL");
     await stopHub(hub3, "SIGKILL");
   }
+
+  // =========================================================================
+  // B) hub: removing the last legacy token in valid {} takes effect,
+  //    while missing / empty / corrupt tokens.json keeps the previous set
+  // =========================================================================
+  console.log("\n--- B) hub last legacy token reload safety ---");
+  {
+    const dir = path.join(TMP, "secB");
+    fs.mkdirSync(dir, { recursive: true });
+    const kA = makeKey(dir, "alice");
+    writeProjection(dir, ROSTER, [kA.record], 1);
+    const tokFile = path.join(dir, "tokens.json");
+    const legTok = "legacy-last-token-aaaaaaaaaaaaaaaaaaaa";
+    fs.writeFileSync(tokFile, JSON.stringify({ leg: legTok }));
+    const port = await freePort();
+    const hub = await startHub({
+      port,
+      dir,
+      rosterPubB64: ROSTER.publicKey,
+      extraEnv: { CHILLACKS_TOKENS: tokFile },
+    });
+
+    const ac = new AbortController();
+    const streamRes = await fetch(`${hub.url}/stream?agent=leg`, {
+      headers: { "x-chillacks-token": legTok },
+      signal: ac.signal,
+    });
+    let streamClosed = false;
+    (async () => {
+      const r = streamRes.body.getReader();
+      try { while (!(await r.read()).done) {} } catch {}
+      streamClosed = true;
+    })();
+    await new Promise((r) => setTimeout(r, 150));
+
+    const sendLeg = async (txt) =>
+      (await fetch(`${hub.url}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-chillacks-token": legTok },
+        body: JSON.stringify({ text: txt }),
+      })).status;
+
+    // B1: missing file -> keep previous token
+    fs.unlinkSync(tokFile);
+    await new Promise((r) => setTimeout(r, 400));
+    check("B1: missing tokens.json keeps previous token", !streamClosed && (await sendLeg("after unlink")) === 200);
+
+    // B2: 0-byte empty file -> keep previous token
+    fs.writeFileSync(tokFile, "");
+    await new Promise((r) => setTimeout(r, 400));
+    check("B2: 0-byte tokens.json keeps previous token", !streamClosed && (await sendLeg("after 0-byte")) === 200);
+
+    // B3: half-written / corrupt JSON -> keep previous token
+    fs.writeFileSync(tokFile, '{"leg": "half-written');
+    await new Promise((r) => setTimeout(r, 400));
+    check("B3: corrupt tokens.json keeps previous token", !streamClosed && (await sendLeg("after corrupt")) === 200);
+
+    // Mint a ws ticket right before removing the last token
+    const tkRes = await (await fetch(`${hub.url}/ws-ticket`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-chillacks-token": legTok },
+      body: "{}",
+    })).json();
+    check("B4 prep: minted ws-ticket for last legacy token", Boolean(tkRes.ticket));
+
+    // B4: valid {} -> closes open stream, drops ws ticket, refuses /send (401), keeps identity enforced
+    fs.writeFileSync(tokFile, "{}\n");
+    const closed = await waitUntil(() => streamClosed, 2000);
+    const stSend = await sendLeg("after empty obj");
+    const stAnon = (await fetch(`${hub.url}/roster`)).status;
+    // Try upgrading WS with the ticket minted before removal
+    const wsStatus = await new Promise((resolve) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+        const key = crypto.randomBytes(16).toString("base64");
+        sock.write(
+          `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+            `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
+            `Sec-WebSocket-Protocol: chillacks, chillacks.ticket.${tkRes.ticket}\r\n\r\n`,
+        );
+      });
+      let buf = "";
+      sock.on("data", (d) => {
+        buf += d.toString("utf8");
+        if (buf.includes("\r\n")) {
+          const m = /^HTTP\/1\.1 (\d+)/.exec(buf);
+          sock.destroy();
+          resolve(m ? Number(m[1]) : 0);
+        }
+      });
+      sock.on("error", () => resolve(0));
+    });
+    check("B4a: valid {} closes open legacy stream", closed);
+    check("B4b: valid {} refuses /send with removed last token (401)", stSend === 401, `status=${stSend}`);
+    check("B4c: valid {} drops unused ws-ticket for removed last token (401)", wsStatus === 401, `ws=${wsStatus}`);
+    check("B4d: valid {} keeps identity enforced (anon /roster 401)", stAnon === 401, `anon=${stAnon}`);
+    ac.abort();
+    await stopHub(hub, "SIGKILL");
+
+    // B5: legacy-only hub (no pairing) with valid {} also revokes last token without reopening the room
+    const dir2 = path.join(TMP, "secB-legacy");
+    fs.mkdirSync(dir2, { recursive: true });
+    const tokFile2 = path.join(dir2, "tokens.json");
+    fs.writeFileSync(tokFile2, JSON.stringify({ leg: legTok }));
+    const port2 = await freePort();
+    const hub2 = await startHub({ port: port2, dir: dir2, extraEnv: { CHILLACKS_TOKENS: tokFile2 } });
+    fs.writeFileSync(tokFile2, "{}\n");
+    await new Promise((r) => setTimeout(r, 450));
+    const stSend2 = (await fetch(`${hub2.url}/send`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-chillacks-token": legTok },
+      body: JSON.stringify({ text: "nope" }),
+    })).status;
+    const stAnon2 = (await fetch(`${hub2.url}/roster`)).status;
+    check(
+      "B5: legacy-only hub revokes last token on valid {} while keeping room closed",
+      stSend2 === 401 && stAnon2 === 401,
+      `send=${stSend2} anon=${stAnon2}`,
+    );
+    await stopHub(hub2, "SIGKILL");
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }
