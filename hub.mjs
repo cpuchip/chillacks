@@ -1371,11 +1371,17 @@ async function route(req, res) {
     );
     const heldFor = msg.to && n && quiet.has(msg.to) && p.echo !== true ? quiet.get(msg.to) : 0;
     const heldBy = group && p.echo !== true ? group.filter((g) => g !== msg.from && quiet.has(g) && members.get(g)?.size) : [];
+    const missed = group
+      ? group.filter((g) => (g !== msg.from || p.echo === true) && !members.get(g)?.size)
+      : msg.to && (msg.to !== msg.from || p.echo === true) && !members.get(msg.to)?.size
+        ? [msg.to]
+        : [];
     return json(200, {
       ok: true,
       id: msg.id,
       delivered_to: n,
       ...(group ? { group } : {}),
+      ...(missed.length ? { missed } : {}),
       ...(heldFor ? { held_s: heldFor } : {}),
       ...(heldBy.length ? { held_by: Object.fromEntries(heldBy.map((g) => [g, quiet.get(g)])) } : {}),
       ...(unknown ? { unknown: true, suggest: nearestNames(msg.to) } : {}),

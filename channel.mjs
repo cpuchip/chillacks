@@ -380,11 +380,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
             ? ` Did you mean ${out.suggest.join(" or ")}?`
             : " Check chillacks_roster for the exact name.")
         : "";
+      const absent = Array.isArray(out.missed) && out.missed.length
+        ? `, not present: ${out.missed.join(", ")}`
+        : "";
       return {
         content: [
           {
             type: "text",
-            text: `sent as ${ME} -> ${dest} (${out.delivered_to} recipient(s), msg #${out.id})${out.held_s ? `, held up to ${out.held_s} s by ${args.to}'s quiet window` : ""}${warn}${pull}${unknown}`,
+            text: `sent as ${ME} -> ${dest} (${out.delivered_to} recipient(s), msg #${out.id})${out.held_s ? `, held up to ${out.held_s} s by ${args.to}'s quiet window` : ""}${absent}${warn}${pull}${unknown}`,
           },
         ],
       };

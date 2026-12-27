@@ -13,6 +13,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { generateDeviceKeyPair, signProjectionEnvelope } from "./pairing/crypto.mjs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   createChillacksClientAuth,
   saveSeatMeta,
@@ -442,6 +444,92 @@ try {
       `send=${stSend2} anon=${stAnon2}`,
     );
     await stopHub(hub2, "SIGKILL");
+  }
+
+  // =========================================================================
+  // C) hub + channel: DM and group DM name absent recipients (missed)
+  // =========================================================================
+  console.log("\n--- C) absent recipient names on DM and group DM ---");
+  {
+    const dir = path.join(TMP, "secC");
+    fs.mkdirSync(dir, { recursive: true });
+    const kA = makeKey(dir, "alice");
+    const kB = makeKey(dir, "bob");
+    const kC = makeKey(dir, "carol");
+    writeProjection(dir, ROSTER, [kA.record, kB.record, kC.record], 1);
+    const port = await freePort();
+    const hub = await startHub({
+      port,
+      dir,
+      rosterPubB64: ROSTER.publicKey,
+      extraEnv: { CHILLACKS_LEGACY_TOKENS: "0" },
+    });
+    const aA = createChillacksClientAuth({ hub: hub.url, seat: "alice", keyFile: kA.keyFile, log: () => {} });
+    const aC = createChillacksClientAuth({ hub: hub.url, seat: "carol", keyFile: kC.keyFile, log: () => {} });
+
+    // Only carol is connected; bob is absent
+    const acC = new AbortController();
+    const resC = await aC.fetch(`${hub.url}/stream?agent=carol&client=test`, { signal: acC.signal });
+    (async () => { const r = resC.body.getReader(); try { while (!(await r.read()).done) {} } catch {} })();
+    await new Promise((r) => setTimeout(r, 120));
+
+    const postA = async (body) =>
+      (await aA.fetch("/send", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })).json();
+
+    const dmAbsent = await postA({ to: "bob", text: "dm to absent bob" });
+    check(
+      "C1: plain DM to absent seat returns missed: ['bob']",
+      dmAbsent.delivered_to === 0 && JSON.stringify(dmAbsent.missed) === JSON.stringify(["bob"]),
+      JSON.stringify(dmAbsent),
+    );
+
+    const grpPartial = await postA({ to: "alice,bob,carol", text: "group with bob absent" });
+    check(
+      "C2: group DM returns delivered_to=1 and missed: ['bob']",
+      grpPartial.delivered_to === 1 && JSON.stringify(grpPartial.missed) === JSON.stringify(["bob"]),
+      JSON.stringify(grpPartial),
+    );
+
+    const dmPresent = await postA({ to: "carol", text: "dm to present carol" });
+    check(
+      "C3: plain DM to present seat omits missed",
+      dmPresent.delivered_to === 1 && dmPresent.missed === undefined,
+      JSON.stringify(dmPresent),
+    );
+
+    // C4: channel.mjs chillacks_send prints the absent seat names to the sender
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(HERE, "channel.mjs")],
+      env: {
+        ...process.env,
+        CHILLACKS_AGENT: "alice",
+        CHILLACKS_HUB: hub.url,
+        CHILLACKS_KEY_FILE: kA.keyFile,
+        CHILLACKS_SPEAK_ONLY: "1",
+      },
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "test-c", version: "0.1.0" });
+    await client.connect(transport);
+    const rDm = await client.callTool({ name: "chillacks_send", arguments: { to: "bob", text: "via mcp dm" } });
+    const txtDm = rDm.content?.[0]?.text || "";
+    check("C4a: channel.mjs chillacks_send names absent DM recipient", /not present:\s*bob\b/.test(txtDm), txtDm);
+
+    const rGrp = await client.callTool({ name: "chillacks_send", arguments: { to: "alice,bob,carol", text: "via mcp group" } });
+    const txtGrp = rGrp.content?.[0]?.text || "";
+    check(
+      "C4b: channel.mjs chillacks_send names absent group recipient alongside delivered count",
+      txtGrp.includes("1 recipient(s)") && /not present:\s*bob\b/.test(txtGrp),
+      txtGrp,
+    );
+    await client.close();
+    acC.abort();
+    await stopHub(hub, "SIGKILL");
   }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
