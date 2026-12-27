@@ -383,7 +383,10 @@ export function createSeatAuthClient({
     if (res.status === 503 || code === "projection_stale" || res.status === 429 || res.status >= 500) {
       throw new SeatTransientAuthError(code, message, { status: res.status });
     }
-    if (res.status === 401 || res.status === 403 || res.status === 404 || REFUSAL_CODES.has(code)) {
+    // Only explicit refusal codes mean this key is permanently refused; transient
+    // 401/403/404 responses (such as a lost or expired challenge across a hub
+    // restart, or a hub starting without pairing enabled) retry with backoff.
+    if (REFUSAL_CODES.has(code)) {
       await raiseRefusal(code, message, res.status, res.data);
     }
     throw new SeatTransientAuthError(code, message, { status: res.status });
