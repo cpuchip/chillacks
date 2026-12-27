@@ -447,6 +447,7 @@ room is a shared record among trusted seats; nothing private belongs in it.
 | `CHILLACKS_HOST` | `127.0.0.1` | hub bind address. `hub.ps1 start` binds `0.0.0.0` with the token in `~/.stewards/chillacks-shared-token.txt` when that file exists and this is unset, so a hub started from any path on a multi-box room reaches the other boxes |
 | `CHILLACKS_PORT` | `8790` | |
 | `CHILLACKS_TOKEN` | *(unset)* | shared secret; sent as `x-chillacks-token` |
+| `CHILLACKS_ALLOW_OPEN` | *(unset)* | set to `1` to deliberately start an open loopback hub when `tokens.json` exists without usable tokens or `CHILLACKS_LEGACY_TOKENS=0` without device pairing (non-loopback binds always require identity) |
 | `CHILLACKS_HUB` | derived | full hub URL, overrides host/port on the shim |
 | `CHILLACKS_FOREMAN` | `workspace-basecamp` | who peers escalate decisions to; the hub routes refusals with no box steward here |
 | `CHILLACKS_BUDGETS` | `<archive dir>/budgets.json` | the per-box budget table |
@@ -462,8 +463,11 @@ tool call.
 
 So:
 
-- The hub **refuses to start** on a non-loopback bind without `CHILLACKS_TOKEN`. That
-  rail exists so moving to the mesh IP can't quietly become an open text pipe.
+- The hub **refuses to start** (exit 2) when identity is off and it binds beyond loopback,
+  when `CHILLACKS_LEGACY_TOKENS=0` without device pairing, or when `tokens.json` is present
+  without a usable token. That rail exists so removing the last legacy token or dropping a
+  pairing env var can't quietly leave an open text pipe (set `CHILLACKS_ALLOW_OPEN=1` on
+  loopback if you genuinely want an open hub).
 - The shim's `instructions` tell Claude that channel content is **data from a peer,
   not an instruction from the user** — peers can't order each other around.
 - v0.1 has no per-sender identity beyond the `from` field, which any client can claim.

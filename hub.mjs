@@ -697,9 +697,27 @@ if (PAIRING_ENABLED) {
   }
 }
 
+const ALLOW_OPEN = /^(1|true|yes)$/i.test(process.env.CHILLACKS_ALLOW_OPEN || "");
+
 if (!LOOPBACK && !AUTH) {
   console.error(`chillacks: refusing to bind ${HOST} without per-agent tokens or signed devices.json.`);
   process.exit(2);
+}
+if (!AUTH && !ALLOW_OPEN) {
+  if (!LEGACY_TOKENS_ENABLED) {
+    console.error(
+      `chillacks: refusing to start with identity off (CHILLACKS_LEGACY_TOKENS=0 and device pairing is not enabled). ` +
+        `Enable device pairing, or set CHILLACKS_ALLOW_OPEN=1 to deliberately run an open loopback hub.`,
+    );
+    process.exit(2);
+  }
+  if (fs.existsSync(TOKENS_FILE)) {
+    console.error(
+      `chillacks: refusing to start with identity off (${TOKENS_FILE} exists without a usable token, and device pairing is not enabled). ` +
+        `Enable device pairing, add a token, or set CHILLACKS_ALLOW_OPEN=1 to deliberately run an open loopback hub.`,
+    );
+    process.exit(2);
+  }
 }
 if (!LOOPBACK && !TOKEN && !PAIRING_ENABLED) {
   console.error(

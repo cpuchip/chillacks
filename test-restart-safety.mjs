@@ -444,6 +444,83 @@ try {
       `send=${stSend2} anon=${stAnon2}`,
     );
     await stopHub(hub2, "SIGKILL");
+
+    // B6: startup safety when identity is off (refuse exit 2 on tokens.json={}, LEGACY_TOKENS=0, or 0.0.0.0;
+    // allow open loopback only with CHILLACKS_ALLOW_OPEN=1; pairing-on hub starts unchanged)
+    const runHubStartup = async ({ dir: hDir, extraEnv = {} }) => {
+      const pPort = await freePort();
+      const baseEnv = { ...process.env };
+      for (const k of Object.keys(baseEnv)) if (k.startsWith("CHILLACKS")) delete baseEnv[k];
+      const proc = spawn(process.execPath, [path.join(HERE, "hub.mjs")], {
+        cwd: HERE,
+        env: {
+          ...baseEnv,
+          HOME: hDir,
+          USERPROFILE: hDir,
+          CHILLACKS_HOST: "127.0.0.1",
+          CHILLACKS_PORT: String(pPort),
+          CHILLACKS_ARCHIVE: hDir,
+          ...extraEnv,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      proc.stdout.on("data", (d) => (out += d));
+      proc.stderr.on("data", (d) => (out += d));
+      const deadline = Date.now() + 3000;
+      let started = false;
+      let sendStatus = null;
+      while (Date.now() < deadline) {
+        if (proc.exitCode !== null) break;
+        try {
+          const r = await fetch(`http://127.0.0.1:${pPort}/send`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ from: "boss", to: "alice", text: "hi" }),
+          });
+          started = true;
+          sendStatus = r.status;
+          break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const exitCode = proc.exitCode;
+      if (exitCode === null) {
+        try { proc.kill("SIGKILL"); } catch {}
+        await new Promise((r) => proc.once("exit", r));
+      }
+      return { exitCode, started, sendStatus, out };
+    };
+
+    const dirB6a = path.join(TMP, "secB6a-empty-tok");
+    fs.mkdirSync(dirB6a, { recursive: true });
+    fs.writeFileSync(path.join(dirB6a, "tokens.json"), "{}\n");
+    const b6a = await runHubStartup({ dir: dirB6a });
+    check("B6a: startup with tokens.json={} and no pairing refuses (exit 2)", b6a.exitCode === 2 && !b6a.started, `exit=${b6a.exitCode} started=${b6a.started} send=${b6a.sendStatus}`);
+
+    const dirB6b = path.join(TMP, "secB6b-leg-off");
+    fs.mkdirSync(dirB6b, { recursive: true });
+    const b6b = await runHubStartup({ dir: dirB6b, extraEnv: { CHILLACKS_LEGACY_TOKENS: "0" } });
+    check("B6b: startup with CHILLACKS_LEGACY_TOKENS=0 and no pairing refuses (exit 2)", b6b.exitCode === 2 && !b6b.started, `exit=${b6b.exitCode} started=${b6b.started} send=${b6b.sendStatus}`);
+
+    const dirB6c = path.join(TMP, "secB6c-nonloop");
+    fs.mkdirSync(dirB6c, { recursive: true });
+    const b6c = await runHubStartup({ dir: dirB6c, extraEnv: { CHILLACKS_HOST: "0.0.0.0" } });
+    check("B6c: startup on 0.0.0.0 with identity off refuses (exit 2)", b6c.exitCode === 2 && !b6c.started, `exit=${b6c.exitCode} started=${b6c.started}`);
+
+    const b6d = await runHubStartup({ dir: dirB6a, extraEnv: { CHILLACKS_ALLOW_OPEN: "1" } });
+    check("B6d: CHILLACKS_ALLOW_OPEN=1 on loopback intentionally allows open start", b6d.started && b6d.sendStatus === 200, `exit=${b6d.exitCode} started=${b6d.started} send=${b6d.sendStatus}`);
+
+    const dirB6e = path.join(TMP, "secB6e-pairing-prod");
+    fs.mkdirSync(dirB6e, { recursive: true });
+    fs.writeFileSync(path.join(dirB6e, "tokens.json"), "{}\n");
+    const kB6 = makeKey(dirB6e, "alice");
+    writeProjection(dirB6e, ROSTER, [kB6.record], 1);
+    const b6e = await runHubStartup({
+      dir: dirB6e,
+      extraEnv: { CHILLACKS_ROSTER_PUBKEY: ROSTER.publicKey, CHILLACKS_LEGACY_TOKENS: "0" },
+    });
+    check("B6e: projection-mode pairing start with tokens.json={} and LEGACY_TOKENS=0 starts closed (401)", b6e.started && b6e.sendStatus === 401, `exit=${b6e.exitCode} started=${b6e.started} send=${b6e.sendStatus}`);
   }
 
   // =========================================================================
