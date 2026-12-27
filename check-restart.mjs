@@ -365,7 +365,8 @@ async function main(argv) {
     const outPath = argVal(argv, "--out", "");
     if (!outPath) {
       console.error("usage: check-restart.mjs snapshot --out <file> [--hub URL] [--seat NAME] [--devices FILE]");
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
     const roster = await fetchRoster({ hub, seat, archiveDir });
     const snap = {
@@ -380,7 +381,7 @@ async function main(argv) {
     console.log(`snapshot saved to ${outPath} (${snap.members.length} seat(s) present at ${snap.taken_at})`);
     const sc = checkDeviceScopes(devicesPath);
     printScopes(sc);
-    if (!sc.ok) process.exit(1);
+    if (!sc.ok) process.exitCode = 1;
     return;
   }
 
@@ -390,7 +391,8 @@ async function main(argv) {
       console.error(
         "usage: check-restart.mjs compare --before <snapshot.json> [--hub URL] [--seat NAME] [--archive DIR] [--devices FILE] [--window 60] [--uncertain 5] [--cut ISO]",
       );
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
     const before = JSON.parse(fs.readFileSync(beforePath, "utf8"));
     const after = await fetchRoster({ hub, seat, archiveDir });
@@ -402,7 +404,8 @@ async function main(argv) {
       cutMs = Date.parse(cutArg);
       if (!Number.isFinite(cutMs)) {
         console.error(`invalid --cut timestamp: ${cutArg}`);
-        process.exit(2);
+        process.exitCode = 2;
+        return;
       }
     }
 
@@ -463,17 +466,18 @@ async function main(argv) {
       }
     }
 
-    process.exit(attention ? 1 : 0);
+    process.exitCode = attention ? 1 : 0;
+    return;
   }
 
   console.error("usage: check-restart.mjs snapshot | compare [options]");
-  process.exit(2);
+  process.exitCode = 2;
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main(process.argv.slice(2)).catch((err) => {
     console.error(`[check-restart] ${err?.message || err}`);
-    process.exit(2);
+    process.exitCode = 2;
   });
 }

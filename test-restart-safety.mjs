@@ -1022,6 +1022,46 @@ try {
         JSON.stringify(nocutAudit.items),
       );
 
+      // F3g: Snapshot at 0 s, stop at 40 s, hub back at 70 s, bob back at 110 s (msgs at -3, 38, 75, 100, 118)
+      const f3gRoom = path.join(fDir, "room-timeline.jsonl");
+      const f3gWakes = path.join(fDir, "wakes-timeline.jsonl");
+      fs.writeFileSync(
+        f3gRoom,
+        [
+          JSON.stringify({ id: 1, from: "alice", to: "bob", text: "m1 before snap", ts: isoS(-3) }),
+          JSON.stringify({ id: 2, from: "alice", to: "bob", text: "m2 2s before stop", ts: isoS(38) }),
+          JSON.stringify({ id: 3, from: "alice", to: "bob", text: "m3 while bob away", ts: isoS(75) }),
+          JSON.stringify({ id: 4, from: "alice", to: "bob", text: "m4 still away", ts: isoS(100) }),
+          JSON.stringify({ id: 5, from: "alice", to: "bob", text: "m5 after bob back", ts: isoS(118) }),
+        ].join("\n") + "\n",
+      );
+      fs.writeFileSync(
+        f3gWakes,
+        [
+          JSON.stringify({ ts: isoS(-3), to: "bob", ids: [1] }),
+          JSON.stringify({ ts: isoS(38), to: "bob", ids: [2] }),
+          JSON.stringify({ ts: isoS(118), to: "bob", ids: [5] }),
+        ].join("\n") + "\n",
+      );
+      const tlAudit = mod.auditWindowMessages({
+        roomFile: f3gRoom,
+        wakesFile: f3gWakes,
+        before: { taken_at: isoS(0), members: ["alice", "bob"], seats: { alice: { auth: "key" }, bob: { auth: "key" } } },
+        after: { members: ["alice", "bob"], seats: { alice: { auth: "key", since: isoS(70) }, bob: { auth: "key", since: isoS(110) } } },
+        nowMs: tSnap + 130 * 1000,
+      });
+      const tlById = Object.fromEntries(tlAudit.items.map((x) => [x.id, x]));
+      check(
+        "F3g: 0/40/70/110 timeline flags #1,#2 uncertain, #3,#4 missed, and leaves #5 clean",
+        tlAudit.ok === true &&
+          JSON.stringify(tlById[1]?.uncertain) === JSON.stringify(["bob"]) &&
+          JSON.stringify(tlById[2]?.uncertain) === JSON.stringify(["bob"]) &&
+          JSON.stringify(tlById[3]?.missed) === JSON.stringify(["bob"]) &&
+          JSON.stringify(tlById[4]?.missed) === JSON.stringify(["bob"]) &&
+          !tlById[5],
+        JSON.stringify(tlAudit.items),
+      );
+
       // F4: Live CLI end-to-end snapshot -> restart -> compare against real hub (verifies streams field in /roster too)
       const fLiveDir = path.join(TMP, "secF-live");
       fs.mkdirSync(fLiveDir, { recursive: true });
@@ -1093,6 +1133,11 @@ try {
         "F4d: CLI compare exits 1 when archive room.jsonl or devices.json is missing",
         cmpNoArch.code === 1 && /NOT RUN/.test(cmpNoArch.out) && cmpNoDev.code === 1 && /devices check: ERROR/.test(cmpNoDev.out),
         `noArch=${cmpNoArch.code} noDev=${cmpNoDev.code}`,
+      );
+      const checkRestartSrc = fs.readFileSync(path.join(HERE, "check-restart.mjs"), "utf8");
+      check(
+        "F4e: check-restart.mjs uses process.exitCode (no hard process.exit after fetch)",
+        !/process\.exit\s*\(/.test(checkRestartSrc) && /process\.exitCode\s*=/.test(checkRestartSrc),
       );
       c1After();
       await stopHub(hub, "SIGKILL");
