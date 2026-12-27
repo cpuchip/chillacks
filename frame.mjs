@@ -16,6 +16,21 @@ export const groupOf = (m) =>
 export const head = (m) =>
   `[chillacks ${scopeOf(m)}] from ${label(m.from)} (msg #${num(m.id)}${m.ref ? `, ref #${num(m.ref)}` : ""}${groupOf(m)}):`;
 
+/** Everything a reader may take for the end of a line. */
+const BREAKS = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/g;
+
+/** A peer's text where it stands beside other messages or the listener's own words: every line after its first is
+ *  indented, so a line it holds never looks like a line the listener wrote. */
+export const inset = (text) => String(text ?? "").replace(BREAKS, "\n    ");
+
+/** The same on one line, for lists and logs. */
+export const oneLine = (text) => String(text ?? "").replace(BREAKS, " ");
+
+/** Claude Code wraps a room message in its own tag and escapes only the closing one. An opening tag of that kind in a
+ *  peer's text loses its bracket here, so one message always reads as one message. Other tags are left alone. */
+export const plainTags = (text) =>
+  String(text ?? "").replace(/<(?=\s*\/?\s*(?:channel|system-reminder|task-notification)\b)/gi, "&lt;");
+
 /** For a session's own inbox: the listener's note, the header, then the peer's text to the end. */
 export function renderInbox(m, seat) {
   return (
@@ -29,5 +44,5 @@ export function renderInbox(m, seat) {
 
 /** For a line-per-message reader: the header and the text on one line, line breaks in the text escaped. */
 export function renderLine(m) {
-  return `${head(m)} ${String(m.text).replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n")}`;
+  return `${head(m)} ${String(m.text).replace(/\\/g, "\\\\").replace(BREAKS, "\\n")}`;
 }

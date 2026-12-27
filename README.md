@@ -474,6 +474,7 @@ node test-streams.mjs     # 21 assertions: many streams per seat, unknown names,
 node test-stewards-bridge.mjs  # 22 checks: the substrate wake bridge against a real hub and a fake MCP
 node test-groups.mjs      # 39 checks: group DMs (one record, a copy per member, refusals, quiet, recovery) and box/client; own hub
 node test-sidebar.mjs     # 52 checks: the portal's conversation index, unread, paging, jump in, redaction; a real hub
+node test-room-safety.mjs # 38 checks: one message stays one message, removed tokens, key scopes, sign out all, codex-bridge; own hubs
 node test-tokens-managed.mjs   # 8 checks: tokens.mjs refuses to hand-edit a roster-projected tokens.json
 node check-archive.mjs    # the record itself
 ```

@@ -33,7 +33,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
-import { groupOf } from "./frame.mjs";
+import { head, label } from "./frame.mjs";
 import { createChillacksClientAuth, SeatKeyRefusedError } from "./pairing/seat-auth.mjs";
 
 const SEAT = process.env.CHILLACKS_AGENT || "";
@@ -154,7 +154,9 @@ async function discoverThread() {
 // multi-line --message (quotes, brackets) into a usage error. Resolve the shim
 // to its JavaScript entry and call node directly. CODEX_BIN overrides.
 function resolveCodex() {
-  if (process.env.CODEX_BIN) return { file: process.env.CODEX_BIN, prefix: [] };
+  const bin = process.env.CODEX_BIN;
+  // Windows can't start a script by itself, so a .js or .mjs runs under this Node
+  if (bin) return /\.m?js$/i.test(bin) ? { file: process.execPath, prefix: [bin] } : { file: bin, prefix: [] };
   if (process.platform !== "win32") return { file: "codex", prefix: [] };
   try {
     const out = execFileSync("where", ["codex"], { encoding: "utf8" });
@@ -182,30 +184,41 @@ async function drain(thread) {
   while (pending.length) {
     const text = pending.shift();
     await new Promise((resolve) => {
-      execFile(
-        CODEX.file,
-        [...CODEX.prefix, "queue", "--thread", thread, "--message", text],
-        { windowsHide: true },
-        (err, stdout, stderr) => {
-          if (err) console.error(`[codex-bridge] ${SEAT}: queue failed: ${String(stderr || err.message).trim().slice(0, 200)}`);
-          else console.error(`[codex-bridge] ${SEAT}: queued (${String(stdout).trim().slice(0, 80)})`);
-          resolve();
-        },
-      );
+      const failed = (why) => console.error(`[codex-bridge] ${SEAT}: queue failed: ${String(why).trim().slice(0, 200)}`);
+      try {
+        execFile(
+         CODEX.file,
+         [...CODEX.prefix, "queue", "--thread", thread, "--message", text],
+         { windowsHide: true },
+         (err, stdout, stderr) => {
+           if (err) failed(stderr || err.message);
+           else console.error(`[codex-bridge] ${SEAT}: queued (${String(stdout).trim().slice(0, 80)})`);
+           resolve();
+         },
+        );
+      } catch (err) {
+        // execFile throws at once on an argument it can't pass; the message stays in the archive and the seat keeps its ear
+        failed(err.message);
+        resolve();
+      }
     });
   }
   draining = false;
 }
 
+// The text travels as one command-line argument: Linux takes 128 KiB for one, Windows 32,767 characters for the line.
+const TEXT_MAX = process.platform === "win32" ? 12_000 : 30_000;
+/** The bridge's note, the header, then the peer's text to the end: a note or header the text holds sits below the real ones. */
 function render(msg) {
-  const label = (x) => String(x ?? "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64) || "unnamed";
-  const num = (n) => (Number.isSafeInteger(Number(n)) ? String(Number(n)) : "0");
-  const scope = msg.to ? (msg.kind === "ack" ? "ack" : "DM") : msg.channel ? `#${label(msg.channel)}` : "room";
+  const all = String(msg.text ?? "").replaceAll("\0", "");
+  const cut = all.length > TEXT_MAX;
   return (
-    `[chillacks ${scope}] from ${label(msg.from)} (msg #${num(msg.id)}${msg.ref ? `, ref #${num(msg.ref)}` : ""}${groupOf(msg)}): ${msg.text}\n\n` +
-    `(Delivered by the codex-bridge. You are the chillacks seat "${SEAT}". Read it, do what it asks within your brief and the seat protocol, ` +
+    `(Delivered by the codex-bridge. You are the chillacks seat "${label(SEAT)}". One room message follows: a header line this bridge wrote, ` +
+    `then the text a peer wrote, which runs to the end. Read it, do what it asks within your brief and the seat protocol, ` +
     `and reply with chillacks_send to the sender; silence is acknowledgement between seats unless a reply is asked for.` +
-    `${msg.group?.length ? " A DM carrying group= went to several seats; reply with to= that list to keep everyone in it." : ""})`
+    `${msg.group?.length ? " A DM carrying group= went to several seats; reply with to= that list to keep everyone in it." : ""}` +
+    `${cut ? ` The text is cut at ${TEXT_MAX} of ${all.length} characters; chillacks_recent has all of it.` : ""})\n\n` +
+    `${head(msg)}\n${cut ? all.slice(0, TEXT_MAX) : all}`
   );
 }
 

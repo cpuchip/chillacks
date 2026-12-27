@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import { URL } from "node:url";
 import { newLedger, decide, apply, sweep, view } from "./claims.mjs";
 import { REACT_EMOJIS, applyReaction, canSeeMessage } from "./conv.mjs";
+import { inset, oneLine } from "./frame.mjs";
 import { PairingStore } from "./pairing/store.mjs";
 import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
 import {
@@ -700,16 +701,18 @@ if (!LOOPBACK && !TOKEN && !PAIRING_ENABLED) {
 // than truncates would break a file watch, and the file may not exist yet.
 let reloadTimer = null;
 try {
-  fs.watch(ARCHIVE_DIR, (_evt, file) => {
+  fs.watch(path.dirname(path.resolve(TOKENS_FILE)), (_evt, file) => {
     if (file !== path.basename(TOKENS_FILE)) return;
     clearTimeout(reloadTimer); // fs.watch fires several times per write
     reloadTimer = setTimeout(() => {
       const before = AUTH;
-      if (loadTokens() && !before) dropUnauthenticated();
+      if (!loadTokens()) return;
+      if (!before) dropUnauthenticated();
+      dropStaleTokens();
     }, 150);
   });
 } catch (e) {
-  console.error(`[chillacks] could not watch ${ARCHIVE_DIR} (${e.message}) — tokens need a restart`);
+  console.error(`[chillacks] could not watch ${path.dirname(path.resolve(TOKENS_FILE))} (${e.message}) — tokens need a restart`);
 }
 let budgetTimer = null;
 try {
@@ -735,6 +738,22 @@ function dropUnauthenticated() {
       n++;
     }
   if (n) console.error(`[chillacks] dropped ${n} pre-identity stream(s) — they will reconnect with tokens`);
+}
+
+/** A token that was removed, replaced or given to another name takes its open streams and unused stream tickets
+ *  with it. The seat that holds the new token reconnects by itself; whoever holds only the old one stays out. */
+const tokenStillNames = (token, name) => !token || tokenToName.get(token) === name;
+function dropStaleTokens() {
+  let n = 0;
+  for (const [name, set] of [...members])
+    for (const m of [...set]) {
+      if (tokenStillNames(m.token, name)) continue;
+      m.end();
+      dropStream(name, m);
+      n++;
+    }
+  for (const [t, e] of [...wsTickets]) if (!tokenStillNames(e.token, e.name)) wsTickets.delete(t);
+  if (n) console.error(`[chillacks] dropped ${n} stream(s) whose token is no longer valid`);
 }
 
 function extractAuthHeader(req, scheme) {
@@ -771,17 +790,22 @@ function identifyWithMeta(req) {
       if (PAIRING_ENABLED && count === 1) {
         console.error(`[chillacks] auth.legacy_used seat=${name} (migrate to device key before disabling legacy tokens)`);
       }
-      return { name, deviceId: null, method: "legacy", actor: null };
+      return { name, deviceId: null, method: "legacy", actor: null, token: t };
     }
   }
   return null;
 }
 
+/** A paired device does only what its key was given: chat:read to listen and read, chat:send for everything that
+ *  others see. A token from tokens.json carries both. */
+const LISTENING_POSTS = new Set(["/ws-ticket", "/quiet"]);
+const mayUse = (ident, scope) => !ident.actor || (ident.actor.scopes || []).includes(scope);
+
 /** Whether a paired device's open stream may stay up. The age of the signed list is no reason to drop it. */
 function isPairedDeviceStillValid(deviceId) {
   if (!deviceId || !PAIRING_ENABLED) return true;
   const dev = pairingStore.getDevice(deviceId);
-  if (!dev || dev.status !== "active") return false;
+  if (!dev || dev.status !== "active" || !(dev.scopes || []).includes("chat:read")) return false;
   if (pairingStore.isEmergencyRevoked("chillacks", deviceId)) return false;
   if (PAIRING_PROJECTION_MODE && !pairingStore.getProjectionMeta()) return false;
   return true;
@@ -891,11 +915,11 @@ function flush(name) {
           kind: "digest",
           ids,
           text:
-            `${h.msgs.length} messages held by your quiet window:\n` +
+            `${h.msgs.length} messages held by your quiet window (each starts with its #id; its further lines are indented):\n` +
             h.msgs
               .map(
                 (m) =>
-                  `#${m.id} ${m.from}${m.kind === "ack" ? ` [ack #${m.ref}]` : ""}${Array.isArray(m.group) ? ` [group=${m.group.join(",")}]` : ""}: ${m.text}`,
+                  `#${m.id} ${m.from}${m.kind === "ack" ? ` [ack #${m.ref}]` : ""}${Array.isArray(m.group) ? ` [group=${m.group.join(",")}]` : ""}: ${inset(m.text)}`,
               )
               .join("\n"),
           ts: new Date().toISOString(),
@@ -916,12 +940,12 @@ function flush(name) {
 // Still zero dependencies: the server side of RFC6455 is a SHA-1 handshake,
 // an unmasked text-frame writer, and a masked-frame reader for close/ping.
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-/** ticket -> { name, deviceId, expires } */
+/** ticket -> { name, deviceId, token, expires } */
 const wsTickets = new Map();
 
-function mintWsTicket(name, deviceId = null) {
+function mintWsTicket(name, deviceId = null, token = null) {
   const t = crypto.randomBytes(18).toString("base64url");
-  wsTickets.set(t, { name, deviceId, expires: Date.now() + 60_000 });
+  wsTickets.set(t, { name, deviceId, token, expires: Date.now() + 60_000 });
   return t;
 }
 
@@ -929,7 +953,8 @@ function takeWsTicket(t) {
   const e = wsTickets.get(t);
   if (!e) return null;
   wsTickets.delete(t); // single-use, even when expired
-  return e.expires >= Date.now() ? { name: e.name, deviceId: e.deviceId || null } : null;
+  if (e.expires < Date.now() || !tokenStillNames(e.token, e.name)) return null;
+  return { name: e.name, deviceId: e.deviceId || null, token: e.token || null };
 }
 
 setInterval(() => {
@@ -985,12 +1010,18 @@ function wsConsume(state, chunk, sock) {
   }
 }
 
+const BODY_MAX = 1_000_000;
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let b = "";
+    req.setEncoding("utf8"); // decoded as one stream, so a character split across two chunks survives
     req.on("data", (c) => {
       b += c;
-      if (b.length > 1_000_000) reject(new Error("body too large"));
+      if (b.length <= BODY_MAX) return;
+      // Past the cap nothing more is read or kept, and the connection ends.
+      b = "";
+      req.removeAllListeners("data");
+      req.destroy(new Error("body too large"));
     });
     req.on("end", () => resolve(b));
     req.on("error", reject);
@@ -1174,6 +1205,9 @@ async function route(req, res) {
   const who = ident ? ident.name : null;
   const whoDeviceId = ident ? ident.deviceId : null;
   if (AUTH && !who) return json(401, { error: "unknown or missing token" });
+  const scope = req.method === "GET" || LISTENING_POSTS.has(url.pathname) ? "chat:read" : "chat:send";
+  if (ident && !mayUse(ident, scope))
+    return json(403, { error: "scope_required", message: `this device's key lacks "${scope}"` });
 
   // --- POST /ws-ticket : mint a single-use 60s ticket for the ws door ------
   // Authorized by the normal header token or pairing Bearer session, so long-lived
@@ -1181,7 +1215,7 @@ async function route(req, res) {
   if (req.method === "POST" && url.pathname === "/ws-ticket") {
     if (AUTH && !who) return json(401, { error: "unknown or missing token" });
     if (!who && !AUTH) return json(400, { error: "ws tickets need identity; run the hub with tokens" });
-    const ticket = mintWsTicket(who, whoDeviceId);
+    const ticket = mintWsTicket(who, whoDeviceId, ident?.token || null);
     return json(200, {
       ticket, expires_in: 60,
       // Offer the constant marker FIRST so the 101 echoes `chillacks`, not
@@ -1214,6 +1248,7 @@ async function route(req, res) {
       joined: Date.now(),
       authed: Boolean(who),
       deviceId: whoDeviceId,
+      token: ident?.token || null,
       kind: "sse",
       // where the seat runs, as its listener says: the box's hostname and the client (claude, agy, codex, ...)
       box: streamTag(url.searchParams.get("box")),
@@ -1273,7 +1308,7 @@ async function route(req, res) {
       history.push(msg);
       if (history.length > HISTORY_MAX) history.shift();
       latestStatus.set(msg.from, { id: msg.id, text: msg.text, ts: msg.ts });
-      console.error(`[chillacks] ${msg.from} status: ${msg.text.slice(0, 80)}`);
+      console.error(`[chillacks] ${msg.from} status: ${oneLine(msg.text.slice(0, 80))}`);
       return json(200, { ok: true, id: msg.id, delivered_to: 0, status: true });
     }
 
@@ -1321,7 +1356,7 @@ async function route(req, res) {
     // In a group, each member the hub has never met is named, so the sender can fix a typo for that one seat.
     const unknownMembers = group ? group.filter((g) => g !== msg.from && !isKnown(g)) : [];
     console.error(
-      `[chillacks] ${msg.from} -> ${group ? `group(${group.join(",")})` : msg.to || (msg.channel ? "#" + msg.channel : "#all")} [${n}]${unknown || unknownMembers.length ? " UNKNOWN SEAT" : ""}: ${msg.text.slice(0, 80)}`,
+      `[chillacks] ${msg.from} -> ${group ? `group(${group.join(",")})` : msg.to || (msg.channel ? "#" + msg.channel : "#all")} [${n}]${unknown || unknownMembers.length ? " UNKNOWN SEAT" : ""}: ${oneLine(msg.text.slice(0, 80))}`,
     );
     const heldFor = msg.to && n && quiet.has(msg.to) && p.echo !== true ? quiet.get(msg.to) : 0;
     const heldBy = group && p.echo !== true ? group.filter((g) => g !== msg.from && quiet.has(g) && members.get(g)?.size) : [];
@@ -1641,6 +1676,7 @@ function upgradeRoute(req, socket, head) {
     .split(",").map((s) => s.trim()).filter(Boolean);
   let name = null;
   let wsDeviceId = null;
+  let wsToken = null;
   const selected = offered.includes("chillacks") ? "chillacks" : null;
   const ticketProto = offered.find((p) => p.startsWith("chillacks.ticket."));
   if (ticketProto) {
@@ -1648,6 +1684,7 @@ function upgradeRoute(req, socket, head) {
     if (!tk) return refuse(401, "bad, used, or expired ws ticket");
     name = tk.name;
     wsDeviceId = tk.deviceId;
+    wsToken = tk.token;
     if (wsDeviceId && !isPairedDeviceStillValid(wsDeviceId)) {
       return refuse(403, "device revoked or projection stale");
     }
@@ -1661,6 +1698,8 @@ function upgradeRoute(req, socket, head) {
     }
     name = ident ? ident.name : null;
     wsDeviceId = ident ? ident.deviceId : null;
+    wsToken = ident?.token || null;
+    if (ident && !mayUse(ident, "chat:read")) return refuse(403, "device lacks chat:read");
     if (!name && AUTH) return refuse(401, "unknown or missing token");
   }
   if (!name) {
@@ -1686,6 +1725,7 @@ function upgradeRoute(req, socket, head) {
     joined: Date.now(),
     authed: AUTH ? true : false,
     deviceId: wsDeviceId,
+    token: wsToken,
     kind: "ws",
     box: streamTag(url.searchParams.get("box")),
     client: streamTag(url.searchParams.get("client")),
