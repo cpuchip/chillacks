@@ -738,6 +738,177 @@ try {
       await stopHub(hub, "SIGKILL");
     }
   }
+
+  // =========================================================================
+  // F) check-restart.mjs: read-only restart verification script
+  // =========================================================================
+  console.log("\n--- F) read-only restart check script ---");
+  {
+    let mod = null;
+    try { mod = await import("./check-restart.mjs"); } catch {}
+    check("F1 prep: check-restart.mjs exists and exports helpers", typeof mod?.diffRosters === "function" && typeof mod?.checkDeviceScopes === "function" && typeof mod?.auditWindowMessages === "function");
+
+    if (typeof mod?.diffRosters === "function") {
+      // F1: Roster diff catches missing seat, auth downgrade (key -> token), and stream count drop (2 -> 1)
+      const before = {
+        taken_at: "2026-12-27T12:00:00.000Z",
+        members: ["alice", "bob", "carol", "dave"],
+        seats: {
+          alice: { auth: "key", streams: 1 },
+          bob: { auth: "key", streams: 2 },
+          carol: { auth: "key", streams: 1 },
+          dave: { auth: "key", streams: 1 },
+        },
+        channels: { ops: ["alice", "bob"] },
+      };
+      const after = {
+        members: ["alice", "bob", "carol"],
+        seats: {
+          alice: { auth: "key", streams: 1 },
+          bob: { auth: "key", streams: 1 },
+          carol: { auth: "token", streams: 1 },
+        },
+        channels: { ops: ["alice", "bob"] },
+      };
+      const rd = mod.diffRosters(before, after);
+      check(
+        "F1: diffRosters catches missing seat, auth change, and dropped stream count",
+        JSON.stringify(rd.missing) === JSON.stringify(["dave"]) &&
+          rd.auth_changed.some((x) => x.name === "carol" && x.before === "key" && x.after === "token") &&
+          rd.streams_changed.some((x) => x.name === "bob" && x.before === 2 && x.after === 1),
+        JSON.stringify(rd),
+      );
+
+      // F2: devices.json scope check returns ONLY name + yes/no (zero pubkey/fingerprint/device_id leakage)
+      const fDir = path.join(TMP, "secF");
+      fs.mkdirSync(fDir, { recursive: true });
+      const kA = makeKey(fDir, "alice", ["chat:read", "chat:send"]);
+      const kRO = makeKey(fDir, "portal", ["chat:read"]);
+      const devFile = writeProjection(fDir, ROSTER, [kA.record, kRO.record], 1);
+      const sc = mod.checkDeviceScopes(devFile);
+      const scJson = JSON.stringify(sc);
+      check(
+        "F2: checkDeviceScopes flags missing chat:send and leaks zero keys/fingerprints/device_ids",
+        sc.rows.some((r) => r.name === "alice" && r.read === true && r.send === true) &&
+          sc.rows.some((r) => r.name === "portal" && r.read === true && r.send === false) &&
+          !scJson.includes(kA.deviceId) &&
+          !scJson.includes(kA.record.pubkey) &&
+          !scJson.includes(kA.record.fingerprint),
+        scJson,
+      );
+
+      // F3: Message audit around cut: distinguishes missed, held (not wake), uncertain (last 5s before cut), and torn wakes line
+      const cutMs = Date.parse("2026-12-27T12:00:00.000Z");
+      const isoAt = (deltaS) => new Date(cutMs + deltaS * 1000).toISOString();
+      const roomFile = path.join(fDir, "room.jsonl");
+      const wakesFile = path.join(fDir, "wakes.jsonl");
+      fs.writeFileSync(
+        roomFile,
+        [
+          JSON.stringify({ id: 10, from: "alice", to: "bob", text: "clean early dm", ts: isoAt(-20) }),
+          JSON.stringify({ id: 11, from: "alice", to: "bob", text: "last-seconds dm before cut", ts: isoAt(-2) }),
+          JSON.stringify({ id: 12, from: "alice", to: null, group: ["alice", "bob", "carol"], text: "group dm after cut", ts: isoAt(3) }),
+          JSON.stringify({ id: 13, from: "alice", to: "dave", text: "held dm for dave", ts: isoAt(4) }),
+          JSON.stringify({ id: 14, from: "alice", to: null, kind: "status", text: "ignored status", ts: isoAt(5) }),
+          JSON.stringify({ id: 15, from: "alice", to: "bob", text: "outside 60s window", ts: isoAt(-120) }),
+        ].join("\n") + "\n",
+      );
+      fs.writeFileSync(
+        wakesFile,
+        [
+          JSON.stringify({ ts: isoAt(-20), to: "bob", ids: [10] }),
+          JSON.stringify({ ts: isoAt(-2), to: "bob", ids: [11] }),
+          JSON.stringify({ ts: isoAt(3), to: "carol", ids: [12] }),
+          JSON.stringify({ ts: isoAt(4), to: "dave", held: [13] }),
+          '{"ts":"2026-12-27T12:00:05.000Z","to":"bob","id', // torn last line!
+        ].join("\n"),
+      );
+      const roomBeforeBytes = fs.readFileSync(roomFile);
+      const wakesBeforeBytes = fs.readFileSync(wakesFile);
+      const audit = mod.auditWindowMessages({
+        roomFile,
+        wakesFile,
+        before,
+        after,
+        cutMs,
+        windowS: 60,
+        uncertainS: 5,
+      });
+      const byId = Object.fromEntries(audit.items.map((x) => [x.id, x]));
+      check("F3a: clean early woken DM (#10) and out-of-window (#15) and status (#14) are not flagged", !byId[10] && !byId[14] && !byId[15], JSON.stringify(Object.keys(byId)));
+      check("F3b: woken DM in last 5 s before cut (#11) is listed as uncertain", JSON.stringify(byId[11]?.uncertain) === JSON.stringify(["bob"]), JSON.stringify(byId[11]));
+      check("F3c: group DM (#12) flags bob as missed (not carol)", JSON.stringify(byId[12]?.missed) === JSON.stringify(["bob"]), JSON.stringify(byId[12]));
+      check("F3d: held-only DM (#13) is listed as held, not woken, despite torn last line in wakes.jsonl", JSON.stringify(byId[13]?.held) === JSON.stringify(["dave"]) && audit.tornWakes === 1, JSON.stringify(byId[13]));
+      check(
+        "F3e: audit is strictly read-only (room.jsonl and wakes.jsonl bytes unchanged)",
+        Buffer.compare(roomBeforeBytes, fs.readFileSync(roomFile)) === 0 && Buffer.compare(wakesBeforeBytes, fs.readFileSync(wakesFile)) === 0,
+      );
+
+      // F4: Live CLI end-to-end snapshot -> restart -> compare against real hub (verifies streams field in /roster too)
+      const fLiveDir = path.join(TMP, "secF-live");
+      fs.mkdirSync(fLiveDir, { recursive: true });
+      const k1 = makeKey(fLiveDir, "alice", ["chat:read", "chat:send"]);
+      const k2 = makeKey(fLiveDir, "bob", ["chat:read", "chat:send"]);
+      const liveDev = writeProjection(fLiveDir, ROSTER, [k1.record, k2.record], 1);
+      const port = await freePort();
+      let hub = await startHub({ port, dir: fLiveDir, rosterPubB64: ROSTER.publicKey, extraEnv: { CHILLACKS_LEGACY_TOKENS: "0" } });
+      const a1 = createChillacksClientAuth({ hub: hub.url, seat: "alice", keyFile: k1.keyFile, log: () => {} });
+      const a2 = createChillacksClientAuth({ hub: hub.url, seat: "bob", keyFile: k2.keyFile, log: () => {} });
+      const openS = async (auth, seat) => {
+        const ac = new AbortController();
+        const r = await auth.fetch(`${hub.url}/stream?agent=${seat}&client=test`, { signal: ac.signal });
+        (async () => { const rd = r.body.getReader(); try { while (!(await rd.read()).done) {} } catch {} })();
+        return () => ac.abort();
+      };
+      const c1 = await openS(a1, "alice");
+      const c2a = await openS(a2, "bob");
+      const c2b = await openS(a2, "bob"); // 2 streams for bob
+      await new Promise((r) => setTimeout(r, 150));
+
+      const rosterLive = await (await a1.fetch("/roster")).json();
+      check("F4a: GET /roster reports seats.bob.streams === 2", rosterLive.seats?.bob?.streams === 2, JSON.stringify(rosterLive.seats?.bob));
+
+      const snapPath = path.join(fLiveDir, "before-snap.json");
+      const runCli = (args) =>
+        new Promise((resolve) => {
+          const p = spawn(process.execPath, [path.join(HERE, "check-restart.mjs"), ...args], {
+            cwd: HERE,
+            env: { ...process.env, CHILLACKS_AGENT: "alice", CHILLACKS_HUB: hub.url, CHILLACKS_KEY_FILE: k1.keyFile },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "", err = "";
+          p.stdout.on("data", (d) => (out += d));
+          p.stderr.on("data", (d) => (err += d));
+          p.on("close", (code) => resolve({ code, out, err }));
+        });
+
+      const snap = await runCli(["snapshot", "--out", snapPath, "--devices", liveDev]);
+      check("F4b: CLI snapshot exits 0 and prints only names + yes/no", snap.code === 0 && snap.out.includes("alice") && !snap.out.includes(k1.deviceId) && !snap.out.includes(k1.record.pubkey), snap.out.trim());
+
+      // Restart hub, reconnect alice only (bob stays missing), alice sends DM to bob
+      await stopHub(hub, "SIGKILL");
+      c1(); c2a(); c2b();
+      hub = await startHub({ port, dir: fLiveDir, rosterPubB64: ROSTER.publicKey, extraEnv: { CHILLACKS_LEGACY_TOKENS: "0" } });
+      const c1After = await openS(a1, "alice");
+      await new Promise((r) => setTimeout(r, 150));
+      await a1.fetch("/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ to: "bob", text: "missed during restart" }) });
+      await new Promise((r) => setTimeout(r, 100));
+
+      const cmp = await runCli(["compare", "--before", snapPath, "--archive", fLiveDir, "--devices", liveDev]);
+      check(
+        "F4c: CLI compare exits 1, flags missing bob, missed DM, selftest note, and leaks zero key material",
+        cmp.code === 1 &&
+          /missing.*bob/i.test(cmp.out) &&
+          /missed.*bob/i.test(cmp.out) &&
+          /chillacks_selftest/.test(cmp.out) &&
+          !cmp.out.includes(k1.deviceId) &&
+          !cmp.out.includes(k1.record.pubkey),
+        cmp.out.trim(),
+      );
+      c1After();
+      await stopHub(hub, "SIGKILL");
+    }
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

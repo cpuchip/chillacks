@@ -1611,7 +1611,7 @@ async function route(req, res) {
         [...members].map(([n, set]) => {
           const s = [...set].reduce((a, b) => (b.joined >= a.joined ? b : a));
           const auth = s.deviceId ? "key" : s.authed ? "token" : null;
-          return [n, { box: s.box ?? null, client: s.client ?? null, auth, since: new Date(s.joined).toISOString() }];
+          return [n, { box: s.box ?? null, client: s.client ?? null, auth, streams: set.size, since: new Date(s.joined).toISOString() }];
         }),
       ),
       messages: history.length,

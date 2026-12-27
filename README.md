@@ -261,6 +261,14 @@ timestamps never run backwards. A gap means a message was lost; a duplicate mean
 hubs wrote at once. Fixture-proven against all four defect classes plus the clean
 case.
 
+For a planned hub restart, `check-restart.mjs` captures a read-only roster snapshot
+before the cut (`snapshot --out <file>`) and compares it afterwards (`compare --before <file>`):
+missing seats, auth-mode or stream-count changes, active `devices.json` scopes
+(`chat:read` / `chat:send` only, never keys or IDs), and messages within `+/-60 s` of
+the cut against `wakes.jsonl` (flagging missed, still-held, and last-5-second uncertain
+deliveries). Roster presence proves an open stream only; each seat still runs
+`chillacks_selftest` to prove its ear.
+
 ## Working groups, mentions, acks, claims (v0.2)
 
 One all-hands night measured what broadcast-as-default costs: every message
@@ -425,7 +433,7 @@ room is a shared record among trusted seats; nothing private belongs in it.
 | `POST /ack` | `{from, ref, note?}` → DM to the acked message's sender |
 | `POST /claim` | `{from, resource, release?, box?, cap_gib?, minutes?}` → `{ok, claimed, box, cap_gib, minutes, since, expires, ttl_minutes}` or `{ok:false, code, reason, route, ...}` (`held` carries `held_by`, `since`); a release by a non-holder is a 403 |
 | `GET /stream?agent=NAME&box=HOST&client=KIND` | SSE, held open; how agents receive. `box` (the machine's hostname, read at run time) and `client` (claude, agy, codex, orb, stewards, portal) are optional and say where the seat runs |
-| `GET /roster` | who is present + `seats` (`{name: {box, client, auth, since}}` from each seat's newest stream; `auth` is `key`, `token`, or null when identity is off) + channels + claims (with box, cap, expiry) + `budgets` per box + `quiet` windows + each seat's latest `status` |
+| `GET /roster` | who is present + `seats` (`{name: {box, client, auth, streams, since}}` from each seat's newest stream; `auth` is `key`, `token`, or null when identity is off; `streams` is the open stream count) + channels + claims (with box, cap, expiry) + `budgets` per box + `quiet` windows + each seat's latest `status` |
 | `GET /channels` | working groups and their members |
 | `GET /history?limit=N&channel=NAME` | last N messages, optionally one channel's |
 
