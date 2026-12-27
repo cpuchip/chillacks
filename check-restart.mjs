@@ -27,7 +27,9 @@ const SKIP_KINDS = new Set(["claim", "release", "claim-refused", "status", "reac
 /**
  * Compare two roster objects (before snapshot vs live roster after restart).
  * Flags missing seats, newly appeared seats, auth-mode changes (e.g. key -> token),
- * and stream-count changes (e.g. 2 -> 1).
+ * and stream-count changes (e.g. 2 -> 1). When either side omits `streams` (for
+ * example, comparing against an older hub that did not report stream counts),
+ * records the seat in `streams_unknown` instead of inventing a count of 1.
  */
 export function diffRosters(before, after) {
   const bMembers = new Set(Array.isArray(before?.members) ? before.members : Object.keys(before?.seats || {}));
@@ -39,6 +41,7 @@ export function diffRosters(before, after) {
   const added = [...aMembers].filter((n) => !bMembers.has(n)).sort();
   const auth_changed = [];
   const streams_changed = [];
+  const streams_unknown = [];
   let unchanged = 0;
 
   for (const name of [...bMembers].filter((n) => aMembers.has(n)).sort()) {
@@ -49,22 +52,25 @@ export function diffRosters(before, after) {
       auth_changed.push({ name, before: bs.auth ?? null, after: as.auth ?? null });
       changed = true;
     }
-    const bStreams = Number.isInteger(bs.streams) ? bs.streams : 1;
-    const aStreams = Number.isInteger(as.streams) ? as.streams : 1;
-    if (bStreams !== aStreams) {
-      streams_changed.push({ name, before: bStreams, after: aStreams });
+    const bHasStreams = Number.isInteger(bs.streams);
+    const aHasStreams = Number.isInteger(as.streams);
+    if (!bHasStreams || !aHasStreams) {
+      streams_unknown.push(name);
+    } else if (bs.streams !== as.streams) {
+      streams_changed.push({ name, before: bs.streams, after: as.streams });
       changed = true;
     }
     if (!changed) unchanged++;
   }
 
-  return { missing, added, auth_changed, streams_changed, unchanged };
+  return { missing, added, auth_changed, streams_changed, streams_unknown, unchanged };
 }
 
 /**
  * Read active chillacks entries from devices.json and report ONLY each device's
  * name and whether it holds chat:read and chat:send. Never exposes keys,
- * fingerprints, device IDs, or any other field.
+ * fingerprints, device IDs, or any other field. An absent file or a file with
+ * zero active chillacks devices is reported as not ok (never silently clean).
  */
 export function checkDeviceScopes(devicesPath) {
   if (!devicesPath || !fs.existsSync(devicesPath)) {
@@ -94,29 +100,74 @@ export function checkDeviceScopes(devicesPath) {
     });
   }
   rows.sort((a, b) => a.name.localeCompare(b.name));
+  if (rows.length === 0) {
+    return { ok: false, error: "no active chillacks devices found", rows: [], failing: [] };
+  }
   const failing = rows.filter((r) => !r.read || !r.send);
   return { ok: failing.length === 0, error: null, rows, failing };
 }
 
 /**
- * Read-only audit of messages within [cutMs - windowS*1000, cutMs + windowS*1000]
- * against wakes.jsonl. Tolerates torn lines in both files without modifying either.
+ * Read-only audit of messages around a restart against wakes.jsonl.
+ * Tolerates torn lines in both files without modifying either.
  *
- * Per-recipient classification:
- * - missed:    no wake (`ids`) and not currently held (or explicitly dropped)
- * - held:      recorded as `held` without a subsequent `ids` wake or `dropped`
- * - uncertain: woken (`ids`), AND message timestamp falls in [cutMs - uncertainS*1000, cutMs]
- *              (socket bytes written just before a hard kill may have been lost on reset)
+ * Window bounds:
+ * - Without `--cut` (default): starts `windowS` before `before.taken_at` and runs
+ *   until the later of `nowMs` (compare time), the latest `since` on the new roster,
+ *   or `before.taken_at + windowS`. A woken message is flagged `uncertain` whenever
+ *   its wake falls between `before.taken_at - uncertainS` and that recipient's own
+ *   `since` on the new roster (or end of window if the recipient has not returned).
+ * - With explicit `--cut`: starts `windowS` before `cutMs` and runs to the later of
+ *   `cutMs + windowS` or the latest `since` on the new roster; a woken message is
+ *   flagged `uncertain` if its wake falls in `[cutMs - uncertainS, cutMs]`.
+ *
+ * Returns `ok: false` if `room.jsonl` is missing/unreadable or no anchor time exists,
+ * so an unchecked archive never reports clean.
  */
 export function auditWindowMessages({
   roomFile,
   wakesFile,
   before = {},
   after = {},
-  cutMs,
+  cutMs = NaN,
+  nowMs = Date.now(),
   windowS = 60,
   uncertainS = 5,
 }) {
+  const hasCut = Number.isFinite(cutMs);
+  const takenMs = Date.parse(before?.taken_at || "");
+  const anchorMs = hasCut ? cutMs : takenMs;
+  if (!Number.isFinite(anchorMs)) {
+    return {
+      ok: false,
+      error: "missing snapshot taken_at and no --cut supplied",
+      roomMissing: false,
+      wakesMissing: false,
+      minMs: NaN,
+      maxMs: NaN,
+      checkedCount: 0,
+      items: [],
+      tornRoom: 0,
+      tornWakes: 0,
+    };
+  }
+  const roomExists = Boolean(roomFile && fs.existsSync(roomFile));
+  const wakesExists = Boolean(wakesFile && fs.existsSync(wakesFile));
+  if (!roomExists) {
+    return {
+      ok: false,
+      error: `archive file not found: ${roomFile}`,
+      roomMissing: true,
+      wakesMissing: !wakesExists,
+      minMs: NaN,
+      maxMs: NaN,
+      checkedCount: 0,
+      items: [],
+      tornRoom: 0,
+      tornWakes: 0,
+    };
+  }
+
   const woken = new Map(); // to -> Map(id -> latestWakeMs|null)
   const heldSet = new Map(); // to -> Set(id)
   const dropped = new Map(); // to -> Set(id)
@@ -141,7 +192,7 @@ export function auditWindowMessages({
     }
   };
 
-  if (wakesFile && fs.existsSync(wakesFile)) {
+  if (wakesExists) {
     const rawW = fs.readFileSync(wakesFile, "utf8");
     for (const line of rawW.split("\n")) {
       if (!line.trim()) continue;
@@ -168,78 +219,103 @@ export function auditWindowMessages({
     return out;
   };
 
-  const minMs = cutMs - windowS * 1000;
-  const maxMs = cutMs + windowS * 1000;
-  const uncStartMs = cutMs - uncertainS * 1000;
+  let latestAfterSinceMs = -Infinity;
+  for (const info of Object.values(after?.seats || {})) {
+    const sMs = Date.parse(info?.since || "");
+    if (Number.isFinite(sMs) && sMs > latestAfterSinceMs) latestAfterSinceMs = sMs;
+  }
+
+  const minMs = anchorMs - windowS * 1000;
+  const maxMs = hasCut
+    ? Math.max(cutMs + windowS * 1000, latestAfterSinceMs)
+    : Math.max(nowMs, latestAfterSinceMs, anchorMs + windowS * 1000);
+  const uncStartMs = anchorMs - uncertainS * 1000;
 
   const items = [];
   let checkedCount = 0;
 
-  if (roomFile && fs.existsSync(roomFile)) {
-    const rawR = fs.readFileSync(roomFile, "utf8");
-    for (const line of rawR.split("\n")) {
-      if (!line.trim()) continue;
-      let m;
-      try { m = JSON.parse(line); } catch { tornRoom++; continue; }
-      if (!m || !m.id || SKIP_KINDS.has(m.kind)) continue;
-      const t = Date.parse(m.ts || "");
-      if (!Number.isFinite(t) || t < minMs || t > maxMs) continue;
-      checkedCount++;
+  const rawR = fs.readFileSync(roomFile, "utf8");
+  for (const line of rawR.split("\n")) {
+    if (!line.trim()) continue;
+    let m;
+    try { m = JSON.parse(line); } catch { tornRoom++; continue; }
+    if (!m || !m.id || SKIP_KINDS.has(m.kind)) continue;
+    const t = Date.parse(m.ts || "");
+    if (!Number.isFinite(t) || t < minMs || t > maxMs) continue;
+    checkedCount++;
 
-      let targets;
-      let scope;
-      if (Array.isArray(m.group) && m.group.length) {
-        targets = new Set(m.group);
-        scope = `group(${m.group.join(",")})`;
-      } else if (m.to) {
-        targets = new Set([m.to]);
-        scope = `-> ${m.to}`;
-      } else if (m.channel) {
-        targets = chanMembers(m.channel);
-        for (const men of m.mentions || []) targets.add(men);
-        scope = `#${m.channel}`;
+    let targets;
+    let scope;
+    if (Array.isArray(m.group) && m.group.length) {
+      targets = new Set(m.group);
+      scope = `group(${m.group.join(",")})`;
+    } else if (m.to) {
+      targets = new Set([m.to]);
+      scope = `-> ${m.to}`;
+    } else if (m.channel) {
+      targets = chanMembers(m.channel);
+      for (const men of m.mentions || []) targets.add(men);
+      scope = `#${m.channel}`;
+    } else {
+      targets = new Set(allMembers);
+      scope = "#all";
+    }
+    targets.delete(m.from);
+
+    const missed = [];
+    const held = [];
+    const uncertain = [];
+    for (const rec of [...targets].sort()) {
+      const recWoken = woken.get(rec);
+      const wasWoken = Boolean(recWoken?.has(m.id));
+      const wokenAt = wasWoken ? recWoken.get(m.id) : null;
+      const wasHeld = Boolean(heldSet.get(rec)?.has(m.id));
+      const wasDropped = Boolean(dropped.get(rec)?.has(m.id));
+      if (!wasWoken) {
+        if (wasHeld && !wasDropped) held.push(rec);
+        else missed.push(rec);
       } else {
-        targets = new Set(allMembers);
-        scope = "#all";
-      }
-      targets.delete(m.from);
-
-      const missed = [];
-      const held = [];
-      const uncertain = [];
-      for (const rec of [...targets].sort()) {
-        const recWoken = woken.get(rec);
-        const wasWoken = Boolean(recWoken?.has(m.id));
-        const wokenAt = wasWoken ? recWoken.get(m.id) : null;
-        const wasHeld = Boolean(heldSet.get(rec)?.has(m.id));
-        const wasDropped = Boolean(dropped.get(rec)?.has(m.id));
-        if (!wasWoken) {
-          if (wasHeld && !wasDropped) held.push(rec);
-          else missed.push(rec);
-        } else {
-          const wakeTime = Number.isFinite(wokenAt) ? wokenAt : t;
+        const wakeTime = Number.isFinite(wokenAt) ? wokenAt : t;
+        if (hasCut) {
           if (wakeTime >= uncStartMs && wakeTime <= cutMs) {
+            uncertain.push(rec);
+          }
+        } else {
+          const recSinceMs = Date.parse(after?.seats?.[rec]?.since || "");
+          const uncEndMs = Number.isFinite(recSinceMs) ? recSinceMs : maxMs;
+          if (wakeTime >= uncStartMs && wakeTime <= uncEndMs) {
             uncertain.push(rec);
           }
         }
       }
+    }
 
-      if (missed.length || held.length || uncertain.length) {
-        items.push({
-          id: m.id,
-          ts: m.ts,
-          from: m.from,
-          scope,
-          preview: oneLine(String(m.text || "")).slice(0, 80),
-          missed,
-          held,
-          uncertain,
-        });
-      }
+    if (missed.length || held.length || uncertain.length) {
+      items.push({
+        id: m.id,
+        ts: m.ts,
+        from: m.from,
+        scope,
+        preview: oneLine(String(m.text || "")).slice(0, 80),
+        missed,
+        held,
+        uncertain,
+      });
     }
   }
 
-  return { checkedCount, items, tornRoom, tornWakes };
+  return {
+    ok: true,
+    error: null,
+    roomMissing: false,
+    wakesMissing: !wakesExists,
+    minMs,
+    maxMs,
+    checkedCount,
+    items,
+    tornRoom,
+    tornWakes,
+  };
 }
 
 function argVal(argv, flag, fallback = "") {
@@ -302,11 +378,9 @@ async function main(argv) {
     fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
     fs.writeFileSync(outPath, JSON.stringify(snap, null, 2) + "\n");
     console.log(`snapshot saved to ${outPath} (${snap.members.length} seat(s) present at ${snap.taken_at})`);
-    if (devicesPath && fs.existsSync(devicesPath)) {
-      const sc = checkDeviceScopes(devicesPath);
-      printScopes(sc);
-      if (!sc.ok) process.exit(1);
-    }
+    const sc = checkDeviceScopes(devicesPath);
+    printScopes(sc);
+    if (!sc.ok) process.exit(1);
     return;
   }
 
@@ -322,11 +396,14 @@ async function main(argv) {
     const after = await fetchRoster({ hub, seat, archiveDir });
     const windowS = Number(argVal(argv, "--window", "60"));
     const uncertainS = Number(argVal(argv, "--uncertain", "5"));
-    const cutIso = argVal(argv, "--cut", before.taken_at || new Date().toISOString());
-    const cutMs = Date.parse(cutIso);
-    if (!Number.isFinite(cutMs)) {
-      console.error(`invalid --cut timestamp: ${cutIso}`);
-      process.exit(2);
+    const cutArg = argVal(argv, "--cut", "");
+    let cutMs = NaN;
+    if (cutArg) {
+      cutMs = Date.parse(cutArg);
+      if (!Number.isFinite(cutMs)) {
+        console.error(`invalid --cut timestamp: ${cutArg}`);
+        process.exit(2);
+      }
     }
 
     let attention = false;
@@ -334,7 +411,8 @@ async function main(argv) {
     const rd = diffRosters(before, after);
     console.log(
       `roster diff: unchanged=${rd.unchanged} missing=${rd.missing.length} added=${rd.added.length} ` +
-        `auth_changed=${rd.auth_changed.length} streams_changed=${rd.streams_changed.length}`,
+        `auth_changed=${rd.auth_changed.length} streams_changed=${rd.streams_changed.length}` +
+        (rd.streams_unknown.length ? ` streams_unknown=${rd.streams_unknown.length}` : ""),
     );
     if (rd.missing.length) {
       attention = true;
@@ -349,31 +427,40 @@ async function main(argv) {
       attention = true;
       console.log(`  streams changed: ${c.name} (${c.before} -> ${c.after})`);
     }
+    if (rd.streams_unknown.length) {
+      console.log(`  streams unknown before/after (stream count not reported on one side): ${rd.streams_unknown.join(", ")}`);
+    }
     console.log("  Note: roster presence only proves an open stream; each seat must run chillacks_selftest to prove its ear.");
 
-    if (devicesPath && fs.existsSync(devicesPath)) {
-      const sc = checkDeviceScopes(devicesPath);
-      printScopes(sc);
-      if (!sc.ok) attention = true;
-    } else {
-      console.log(`devices check: skipped (${devicesPath} not found)`);
-    }
+    const sc = checkDeviceScopes(devicesPath);
+    printScopes(sc);
+    if (!sc.ok) attention = true;
 
     const roomFile = path.join(archiveDir, "room.jsonl");
     const wakesFile = path.join(archiveDir, "wakes.jsonl");
     const audit = auditWindowMessages({ roomFile, wakesFile, before, after, cutMs, windowS, uncertainS });
-    console.log(
-      `messages within +/-${windowS} s of ${cutIso} (uncertain last ${uncertainS} s before cut): ` +
-        `checked=${audit.checkedCount} flagged=${audit.items.length}` +
-        (audit.tornRoom || audit.tornWakes ? ` torn(room=${audit.tornRoom},wakes=${audit.tornWakes})` : ""),
-    );
-    for (const it of audit.items) {
+    if (!audit.ok) {
       attention = true;
-      const parts = [];
-      if (it.missed.length) parts.push(`missed=[${it.missed.join(",")}]`);
-      if (it.held.length) parts.push(`held=[${it.held.join(",")}]`);
-      if (it.uncertain.length) parts.push(`uncertain=[${it.uncertain.join(",")}]`);
-      console.log(`  #${it.id} ${it.ts} ${it.from} ${it.scope} ${parts.join(" ")} : ${it.preview}`);
+      console.log(`messages check: NOT RUN (${audit.error})`);
+    } else {
+      const spanDesc = Number.isFinite(cutMs)
+        ? `messages within +/-${windowS} s of ${cutArg} (uncertain last ${uncertainS} s before cut)`
+        : `messages from ${new Date(audit.minMs).toISOString()} to ${new Date(audit.maxMs).toISOString()} ` +
+          `(uncertain from ${uncertainS} s before snapshot until each seat's own reconnect)`;
+      console.log(
+        `${spanDesc}: checked=${audit.checkedCount} flagged=${audit.items.length}` +
+          (audit.wakesMissing ? " (wakes.jsonl not found)" : "") +
+          (audit.tornRoom || audit.tornWakes ? ` torn(room=${audit.tornRoom},wakes=${audit.tornWakes})` : ""),
+      );
+      if (audit.tornRoom > 0) attention = true;
+      for (const it of audit.items) {
+        attention = true;
+        const parts = [];
+        if (it.missed.length) parts.push(`missed=[${it.missed.join(",")}]`);
+        if (it.held.length) parts.push(`held=[${it.held.join(",")}]`);
+        if (it.uncertain.length) parts.push(`uncertain=[${it.uncertain.join(",")}]`);
+        console.log(`  #${it.id} ${it.ts} ${it.from} ${it.scope} ${parts.join(" ")} : ${it.preview}`);
+      }
     }
 
     process.exit(attention ? 1 : 0);

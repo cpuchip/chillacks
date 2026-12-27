@@ -263,11 +263,13 @@ case.
 
 For a planned hub restart, `check-restart.mjs` captures a read-only roster snapshot
 before the cut (`snapshot --out <file>`) and compares it afterwards (`compare --before <file>`):
-missing seats, auth-mode or stream-count changes, active `devices.json` scopes
-(`chat:read` / `chat:send` only, never keys or IDs), and messages within `+/-60 s` of
-the cut against `wakes.jsonl` (flagging missed, still-held, and last-5-second uncertain
-deliveries). Roster presence proves an open stream only; each seat still runs
-`chillacks_selftest` to prove its ear.
+missing seats, auth-mode or stream-count changes (reporting `streams_unknown` when an older
+hub snapshot lacked counts), active `devices.json` scopes (`chat:read` / `chat:send` only,
+never keys or IDs), and messages from `60 s` before the snapshot through reconnect/compare
+against `wakes.jsonl` (flagging missed, still-held, and uncertain deliveries up to each
+seat's own reconnect `since`, or around an explicit `--cut`). Missing archive or devices
+files exit non-zero so an unchecked surface never reports clean. Roster presence proves an
+open stream only; each seat still runs `chillacks_selftest` to prove its ear.
 
 ## Working groups, mentions, acks, claims (v0.2)
 

@@ -820,6 +820,18 @@ try {
         JSON.stringify(rd),
       );
 
+      // F1b: Pre-upgrade hub snapshot without `streams` reports streams_unknown and claims no stream change
+      const rdLegacy = mod.diffRosters(
+        { members: ["alice", "bob"], seats: { alice: { auth: "key" }, bob: { auth: "key" } } },
+        { members: ["alice", "bob"], seats: { alice: { auth: "key", streams: 2 }, bob: { auth: "key", streams: 1 } } },
+      );
+      check(
+        "F1b: pre-upgrade snapshot without streams reports streams_unknown and claims no change",
+        rdLegacy.streams_changed.length === 0 &&
+          JSON.stringify(rdLegacy.streams_unknown) === JSON.stringify(["alice", "bob"]),
+        JSON.stringify(rdLegacy),
+      );
+
       // F2: devices.json scope check returns ONLY name + yes/no (zero pubkey/fingerprint/device_id leakage)
       const fDir = path.join(TMP, "secF");
       fs.mkdirSync(fDir, { recursive: true });
@@ -836,6 +848,16 @@ try {
           !scJson.includes(kA.record.pubkey) &&
           !scJson.includes(kA.record.fingerprint),
         scJson,
+      );
+
+      // F2b: devices.json with 0 active chillacks devices is not ok (never silently clean)
+      const emptyDev = path.join(fDir, "empty-devices.json");
+      fs.writeFileSync(emptyDev, JSON.stringify({ devices: [] }));
+      const scEmpty = mod.checkDeviceScopes(emptyDev);
+      check(
+        "F2b: devices.json with 0 active devices reports ok=false",
+        scEmpty.ok === false && Boolean(scEmpty.error),
+        JSON.stringify(scEmpty),
       );
 
       // F3: Message audit around cut: distinguishes missed, held (not wake), uncertain (last 5s before cut), and torn wakes line
@@ -883,6 +905,44 @@ try {
       check(
         "F3e: audit is strictly read-only (room.jsonl and wakes.jsonl bytes unchanged)",
         Buffer.compare(roomBeforeBytes, fs.readFileSync(roomFile)) === 0 && Buffer.compare(wakesBeforeBytes, fs.readFileSync(wakesFile)) === 0,
+      );
+
+      // F3f: Default mode (no --cut) flags woken msgs up to recipient's own `since` as uncertain,
+      // extends past 60 s for late returners, and clears msgs woken after recipient's `since`
+      const tSnap = Date.parse("2026-12-27T12:00:00.000Z");
+      const isoS = (s) => new Date(tSnap + s * 1000).toISOString();
+      const f3fRoom = path.join(fDir, "room-nocut.jsonl");
+      const f3fWakes = path.join(fDir, "wakes-nocut.jsonl");
+      fs.writeFileSync(
+        f3fRoom,
+        [
+          JSON.stringify({ id: 1, from: "alice", to: "bob", text: "woken 40s after snapshot before kill", ts: isoS(40) }),
+          JSON.stringify({ id: 2, from: "alice", to: "bob", text: "missed 100s after snapshot while away", ts: isoS(100) }),
+          JSON.stringify({ id: 3, from: "alice", to: "bob", text: "woken cleanly after bob reconnected", ts: isoS(150) }),
+        ].join("\n") + "\n",
+      );
+      fs.writeFileSync(
+        f3fWakes,
+        [
+          JSON.stringify({ ts: isoS(40), to: "bob", ids: [1] }),
+          JSON.stringify({ ts: isoS(150), to: "bob", ids: [3] }),
+        ].join("\n") + "\n",
+      );
+      const nocutAudit = mod.auditWindowMessages({
+        roomFile: f3fRoom,
+        wakesFile: f3fWakes,
+        before: { taken_at: isoS(0), members: ["alice", "bob"], seats: { alice: { auth: "key" }, bob: { auth: "key" } } },
+        after: { members: ["alice", "bob"], seats: { alice: { auth: "key", since: isoS(50) }, bob: { auth: "key", since: isoS(120) } } },
+        nowMs: tSnap + 200 * 1000,
+      });
+      const ncById = Object.fromEntries(nocutAudit.items.map((x) => [x.id, x]));
+      check(
+        "F3f: no --cut flags pre-reconnect wake (#1) uncertain, late away DM (#2) missed, post-reconnect (#3) clean",
+        nocutAudit.ok === true &&
+          JSON.stringify(ncById[1]?.uncertain) === JSON.stringify(["bob"]) &&
+          JSON.stringify(ncById[2]?.missed) === JSON.stringify(["bob"]) &&
+          !ncById[3],
+        JSON.stringify(nocutAudit.items),
       );
 
       // F4: Live CLI end-to-end snapshot -> restart -> compare against real hub (verifies streams field in /roster too)
@@ -945,6 +1005,17 @@ try {
           !cmp.out.includes(k1.deviceId) &&
           !cmp.out.includes(k1.record.pubkey),
         cmp.out.trim(),
+      );
+
+      // F4d: Missing room.jsonl or missing devices.json must never report clean (exit 1)
+      const emptyArchive = path.join(TMP, "secF-empty-archive");
+      fs.mkdirSync(emptyArchive, { recursive: true });
+      const cmpNoArch = await runCli(["compare", "--before", snapPath, "--archive", emptyArchive, "--devices", liveDev]);
+      const cmpNoDev = await runCli(["compare", "--before", snapPath, "--archive", fLiveDir, "--devices", path.join(fLiveDir, "missing-devices.json")]);
+      check(
+        "F4d: CLI compare exits 1 when archive room.jsonl or devices.json is missing",
+        cmpNoArch.code === 1 && /NOT RUN/.test(cmpNoArch.out) && cmpNoDev.code === 1 && /devices check: ERROR/.test(cmpNoDev.out),
+        `noArch=${cmpNoArch.code} noDev=${cmpNoDev.code}`,
       );
       c1After();
       await stopHub(hub, "SIGKILL");
