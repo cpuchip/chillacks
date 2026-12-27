@@ -531,6 +531,123 @@ try {
     acC.abort();
     await stopHub(hub, "SIGKILL");
   }
+
+  // =========================================================================
+  // D) hub: quiet window holds DMs for an away seat without counting delivered
+  // =========================================================================
+  console.log("\n--- D) quiet window holds for an away seat (not counted delivered) ---");
+  {
+    const dir = path.join(TMP, "secD");
+    fs.mkdirSync(dir, { recursive: true });
+    const kA = makeKey(dir, "alice");
+    const kB = makeKey(dir, "bob");
+    const kC = makeKey(dir, "carol");
+    writeProjection(dir, ROSTER, [kA.record, kB.record, kC.record], 1);
+    const port = await freePort();
+    let hub = await startHub({
+      port,
+      dir,
+      rosterPubB64: ROSTER.publicKey,
+      extraEnv: { CHILLACKS_LEGACY_TOKENS: "0", CHILLACKS_HELD_MAX_S: "1" },
+    });
+    const aA = createChillacksClientAuth({ hub: hub.url, seat: "alice", keyFile: kA.keyFile, log: () => {} });
+    const aB = createChillacksClientAuth({ hub: hub.url, seat: "bob", keyFile: kB.keyFile, log: () => {} });
+    const aC = createChillacksClientAuth({ hub: hub.url, seat: "carol", keyFile: kC.keyFile, log: () => {} });
+
+    const openInbox = async (auth, seat) => {
+      const ac = new AbortController();
+      const res = await auth.fetch(`${hub.url}/stream?agent=${seat}&client=test`, { signal: ac.signal });
+      const msgs = [];
+      (async () => {
+        const r = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        try {
+          for (;;) {
+            const { value, done } = await r.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let i;
+            while ((i = buf.indexOf("\n\n")) !== -1) {
+              const frame = buf.slice(0, i);
+              buf = buf.slice(i + 2);
+              for (const line of frame.split("\n")) {
+                if (line.startsWith("data: ")) msgs.push(JSON.parse(line.slice(6)));
+              }
+            }
+          }
+        } catch {}
+      })();
+      return { msgs, close: () => ac.abort() };
+    };
+
+    const post = async (auth, route, body) =>
+      (await auth.fetch(route, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })).json();
+
+    // Bob sets a 0.3 s quiet window and is NOT connected (away)
+    await post(aB, "/quiet", { seconds: 0.3 });
+
+    // D1: DM while Bob is away -> delivered_to=0, missed=['bob'], held_s=0.3; Bob gets it on return
+    const d1 = await post(aA, "/send", { to: "bob", text: "held while bob away" });
+    check(
+      "D1a: DM to away quiet seat returns delivered_to=0, missed=['bob'], held_s=0.3",
+      d1.delivered_to === 0 && JSON.stringify(d1.missed) === JSON.stringify(["bob"]) && d1.held_s === 0.3,
+      JSON.stringify(d1),
+    );
+    const sB1 = await openInbox(aB, "bob");
+    const gotD1 = await waitUntil(() => sB1.msgs.some((m) => m.id === d1.id), 2000);
+    check("D1b: Bob receives the held DM once he reconnects within age limit", gotD1, JSON.stringify(sB1.msgs));
+    sB1.close();
+    await new Promise((r) => setTimeout(r, 150));
+
+    // D2: Group DM with Carol present and Bob away-but-quiet -> delivered_to=1, missed=['bob'], held_by:{bob:0.3}
+    const sC = await openInbox(aC, "carol");
+    await new Promise((r) => setTimeout(r, 100));
+    const d2 = await post(aA, "/send", { to: "alice,bob,carol", text: "group while bob away" });
+    check(
+      "D2a: group DM with away quiet Bob returns delivered_to=1, missed=['bob'], held_by:{bob:0.3}",
+      d2.delivered_to === 1 && JSON.stringify(d2.missed) === JSON.stringify(["bob"]) && d2.held_by?.bob === 0.3,
+      JSON.stringify(d2),
+    );
+    // Hub restarts while Bob is still away -> Bob reconnects -> gets d2 via recoverHeld
+    await stopHub(hub, "SIGKILL");
+    sC.close();
+    hub = await startHub({
+      port,
+      dir,
+      rosterPubB64: ROSTER.publicKey,
+      extraEnv: { CHILLACKS_LEGACY_TOKENS: "0", CHILLACKS_HELD_MAX_S: "1" },
+    });
+    const sB2 = await openInbox(aB, "bob");
+    const gotD2 = await waitUntil(() => sB2.msgs.some((m) => m.id === d2.id), 2000);
+    check("D2b: away-held group DM survives hub restart and reaches Bob on reconnect", gotD2, JSON.stringify(sB2.msgs));
+    sB2.close();
+    await new Promise((r) => setTimeout(r, 150));
+
+    // D3: Away, held, returns past HELD_MAX_S (simulating >30 min) -> dropped, sender already told away
+    const d3 = await post(aA, "/send", { to: "bob", text: "stale while bob away" });
+    check(
+      "D3a: sender told away (delivered_to=0, missed=['bob']) and held_s=0.3 at send time",
+      d3.delivered_to === 0 && JSON.stringify(d3.missed) === JSON.stringify(["bob"]) && d3.held_s === 0.3,
+      JSON.stringify(d3),
+    );
+    await new Promise((r) => setTimeout(r, 1400)); // > HELD_MAX_S (1 s)
+    const sB3 = await openInbox(aB, "bob");
+    await new Promise((r) => setTimeout(r, 400));
+    const wakesLines = fs.readFileSync(path.join(dir, "wakes.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const wasDropped = wakesLines.some((w) => w.to === "bob" && Array.isArray(w.dropped) && w.dropped.includes(d3.id));
+    check(
+      "D3b: returning after age limit drops the stale held DM and logs dropped",
+      !sB3.msgs.some((m) => m.id === d3.id) && wasDropped,
+      `msgs=${sB3.msgs.length} dropped=${wasDropped}`,
+    );
+    sB3.close();
+    await stopHub(hub, "SIGKILL");
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

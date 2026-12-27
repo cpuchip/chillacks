@@ -294,8 +294,9 @@ await listen(A); await listen(C);
 await settle(300);
 await post(B, "/quiet", { seconds: 0.5 });
 const stale = await post(A, "/send", { to: B, text: "too old by the time you return" });
-check("age limit: bob is away, so the DM is not held for him", stale.delivered_to === 0, JSON.stringify(stale));
+check("age limit: bob is away with a quiet window, so delivered_to is 0 and held_s is set", stale.delivered_to === 0 && stale.held_s === 0.5, JSON.stringify(stale));
 await listen(B);
+await settle(700); // let the brief-absence held DM flush cleanly before the long-absence drop test
 await post(B, "/quiet", { seconds: 0.5 });
 const old = await post(A, "/send", { to: B, text: "held, then bob leaves for long" });
 await settle(200);

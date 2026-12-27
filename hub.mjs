@@ -862,15 +862,15 @@ function deliver(msg, { echo = false } = {}) {
   for (const name of targets) {
     if (name === msg.from && !echo) continue; // normally don't echo to sender
     const set = members.get(name);
-    if (!set?.size) continue; // the room archives but does not queue — absent means missed
     // A group DM reaches each member as an ordinary DM addressed to it, with the group beside it: a listener that
     // knows nothing of groups reads a DM from the sender, and its reply goes 1:1, which still works.
     const out = group ? { ...msg, to: name } : msg;
     if (out.to && quiet.has(name) && !echo) {
-      hold(name, out); // counted: it will be delivered when the window closes
-      n++;
+      hold(name, out); // hold even when briefly away; only count present recipients as delivered
+      if (set?.size) n++;
       continue;
     }
+    if (!set?.size) continue; // the room archives but does not queue — absent means missed
     for (const m of set) m.write(out); // every stream the name holds, one recipient
     logWake(name, [msg.id]);
     n++;
@@ -1369,8 +1369,8 @@ async function route(req, res) {
     console.error(
       `[chillacks] ${msg.from} -> ${group ? `group(${group.join(",")})` : msg.to || (msg.channel ? "#" + msg.channel : "#all")} [${n}]${unknown || unknownMembers.length ? " UNKNOWN SEAT" : ""}: ${oneLine(msg.text.slice(0, 80))}`,
     );
-    const heldFor = msg.to && n && quiet.has(msg.to) && p.echo !== true ? quiet.get(msg.to) : 0;
-    const heldBy = group && p.echo !== true ? group.filter((g) => g !== msg.from && quiet.has(g) && members.get(g)?.size) : [];
+    const heldFor = msg.to && msg.to !== msg.from && quiet.has(msg.to) && p.echo !== true ? quiet.get(msg.to) : 0;
+    const heldBy = group && p.echo !== true ? group.filter((g) => g !== msg.from && quiet.has(g)) : [];
     const missed = group
       ? group.filter((g) => (g !== msg.from || p.echo === true) && !members.get(g)?.size)
       : msg.to && (msg.to !== msg.from || p.echo === true) && !members.get(msg.to)?.size
