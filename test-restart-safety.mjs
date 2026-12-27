@@ -731,6 +731,28 @@ try {
         `err=${permErr?.code} tmp=${leftAfterFail.length}`,
       );
 
+      // E3b: write failure (e.g. disk full / ENOSPC) -> preserves previous target and cleans up .tmp
+      let writeErr = null;
+      try {
+        mod.writeFileAtomic(target, '{"partial":true}\n', {
+          writeFileSync() {
+            const err = new Error("no space left on device");
+            err.code = "ENOSPC";
+            throw err;
+          },
+        });
+      } catch (e) {
+        writeErr = e;
+      }
+      const leftAfterWriteFail = fs.readdirSync(eDir).filter((f) => f.endsWith(".tmp"));
+      check(
+        "E3b: write failure (ENOSPC) preserves previous target and leaves 0 .tmp",
+        writeErr?.code === "ENOSPC" &&
+          fs.readFileSync(target, "utf8") === '{"alice":60}\n' &&
+          leftAfterWriteFail.length === 0,
+        `err=${writeErr?.code} tmp=${leftAfterWriteFail.length}`,
+      );
+
       // E4: live hub updates channels.json and quiet.json repeatedly -> valid JSON, 0 .tmp left
       const kA = makeKey(eDir, "alice");
       writeProjection(eDir, ROSTER, [kA.record], 1);
