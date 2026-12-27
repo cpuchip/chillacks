@@ -884,6 +884,16 @@ function hold(name, msg) {
   if (!h) {
     h = { msgs: [], timer: setTimeout(() => flush(name), quiet.get(name) * 1000) };
     held.set(name, h);
+  } else if (h.msgs.length) {
+    const cutoff = Date.now() - HELD_MAX_S * 1000;
+    const stale = h.msgs.filter((m) => Date.parse(m.ts) < cutoff);
+    if (stale.length) {
+      h.msgs = h.msgs.filter((m) => Date.parse(m.ts) >= cutoff);
+      logHeld(name, "dropped", stale.map((m) => m.id));
+      console.error(
+        `[chillacks] ${name}: dropped ${stale.length} held message(s) older than ${HELD_MAX_S} s; they are in the archive`,
+      );
+    }
   }
   h.msgs.push(msg);
   logHeld(name, "held", [msg.id]);

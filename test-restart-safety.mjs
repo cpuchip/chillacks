@@ -646,6 +646,25 @@ try {
       `msgs=${sB3.msgs.length} dropped=${wasDropped}`,
     );
     sB3.close();
+    await new Promise((r) => setTimeout(r, 150));
+
+    // D4: Stay away across multiple sends past HELD_MAX_S -> hold() prunes stale entries as new ones arrive
+    const d4a = await post(aA, "/send", { to: "bob", text: "old held msg while bob stays away" });
+    await new Promise((r) => setTimeout(r, 1200)); // > HELD_MAX_S (1 s)
+    const d4b = await post(aA, "/send", { to: "bob", text: "fresh held msg triggers prune" });
+    const wakesAfterD4 = fs
+      .readFileSync(path.join(dir, "wakes.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    const prunedBeforeReturn = wakesAfterD4.some(
+      (w) => w.to === "bob" && Array.isArray(w.dropped) && w.dropped.includes(d4a.id),
+    );
+    check(
+      "D4: hold() prunes held messages older than HELD_MAX_S while recipient remains away",
+      prunedBeforeReturn && d4b.id > d4a.id,
+      `prunedBeforeReturn=${prunedBeforeReturn} d4a=${d4a.id} d4b=${d4b.id}`,
+    );
     await stopHub(hub, "SIGKILL");
   }
 
