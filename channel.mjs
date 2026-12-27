@@ -414,7 +414,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         .map(([c, m]) => `#${label(c)}[${m.join(",")}]`)
         .join(" ");
       const claims = Object.entries(j.claims || {})
-        .map(([res, c]) => `${oneLine(res).replace(/→/g, "-")}→${c.by}`)
+        .map(([res, c]) => `${oneLine(res).replace(/→/g, "-")}→${c.by}${c.overdue ? " (overdue)" : ""}`)
         .join(" ");
       return {
         content: [

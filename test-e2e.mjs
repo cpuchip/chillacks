@@ -51,7 +51,7 @@ const A = "alice", B = "bob";
 const TOK = { [A]: "e2e-token-alice-aaaaaaaaaaaa", [B]: "e2e-token-bob-bbbbbbbbbbbbbb" };
 fs.writeFileSync(TOKENS_FILE, JSON.stringify(TOK));
 // read by the hub from beside the archive (CHILLACKS_BUDGETS unset)
-fs.writeFileSync(path.join(DIR, "budgets.json"), JSON.stringify({ boxa: { mem_gib: 10, route: "boxa-steward" } }));
+fs.writeFileSync(path.join(DIR, "budgets.json"), JSON.stringify({ boxa: { mem_gib: 10, route: "boxa-steward" }, boxs: { mem_gib: 10, until_released: true } }));
 
 const inbox = { [A]: [], [B]: [], lurker: [] };
 let fails = 0;
@@ -178,6 +178,10 @@ const c4 = await bob.callTool({ name: "chillacks_claim", arguments: { resource: 
 check("claim tool: another refusal shows its code and route", /^REFUSED \(unknown_box\): .* ask workspace-basecamp/.test(said(c4)), said(c4));
 const c5 = await bob.callTool({ name: "chillacks_claim", arguments: { resource: ":9000" } });
 check("claim tool: a held resource still reads HELD", /^HELD by alice since /.test(said(c5)), said(c5));
+await alice.callTool({ name: "chillacks_claim", arguments: { resource: "alice-late", box: "boxs", cap_gib: 1, minutes: 0.01 } });
+await settle(900);
+const late = said(await bob.callTool({ name: "chillacks_roster", arguments: {} }));
+check("roster tool: a claim that ran out is marked overdue, the others are not", late.split("overdue").length === 2 && /alice-late→alice \(overdue\)/.test(late), late);
 
 // status and quiet through the shim
 const bobSeen = inbox[B].length;

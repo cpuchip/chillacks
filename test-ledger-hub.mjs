@@ -220,6 +220,11 @@ await settle(600);
 check("the hub logs the unusable row on load", /budget row boxf is unusable/.test(hub.log), hub.log.split("\n").filter((l) => /budget/.test(l)).slice(-2).join(" | "));
 const bad = await post(B, "/claim", { resource: "bob-f", box: "boxf", cap_gib: 1000, minutes: 5 });
 check("a budget row with no mem_gib refuses (fails closed)", bad.ok === false && bad.code === "bad_budget", JSON.stringify(bad));
+fs.writeFileSync(BUDGETS_FILE, JSON.stringify({ ...BUDGETS, boxa: { ...BUDGETS.boxa, mem_gib: 32 }, boxf: { mem_gib: 8, blocks: ["03:25-05:10"] } }));
+await settle(600);
+check("a key nobody knows is named in the hub's log on load", /budget row boxf is unusable \([^\n]*"blocks"/.test(hub.log), hub.log.split("\n").filter((l) => /budget/.test(l)).slice(-2).join(" | "));
+const typo = await post(B, "/claim", { resource: "bob-f", box: "boxf", cap_gib: 1, minutes: 5 });
+check("and in the refusal", typo.code === "bad_budget" && /"blocks"/.test(typo.reason), JSON.stringify(typo));
 fs.writeFileSync(BUDGETS_FILE, "{ not json");
 await settle(600);
 const ro2 = await get("/roster");
@@ -237,6 +242,8 @@ await settle(1200);
 const over = (await get("/roster"));
 check("a lease that ran out stays on the roster as overdue, and counts",
   brief.ok === true && over.claims?.["alice-brief"]?.overdue === true && over.budgets.boxs.in_use_gib === 38, JSON.stringify([over.claims, over.budgets]));
+check("the roster shows which rules are on for each box",
+  over.budgets.boxs.rules?.until_released === true && over.budgets.boxs.rules?.each?.minutes === 180 && JSON.stringify(over.budgets.boxa.rules) === "{}", JSON.stringify(over.budgets));
 check("the roster shows the approval", over.claims?.["alice-long"]?.approved === "#77", JSON.stringify(over.claims));
 for (const s of streams) s.abort();
 hub.kill();

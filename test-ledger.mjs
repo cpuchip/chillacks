@@ -327,11 +327,15 @@ const job = (cap_gib, minutes, more = {}) => ({ resource: "ann-job", box: "boxs"
   const L = newLedger(SELF, { foreman: FOREMAN });
   claim(L, "ann", job(40, 60), NOON);
   const less = claim(L, "ann", job(30, 60), NOON + min(1));
-  check("the same name with less memory is refused: a second job, or a renewal that hides some", !less.ok && less.code === "cap_lowered", JSON.stringify(less));
+  check("the same name with less memory is refused: a second job, or a renewal that hides some", !less.ok && less.code === "cap_lowered" && /approv/.test(less.reason), JSON.stringify(less));
   const away = claim(L, "ann", { ...job(8, 60), box: "boxa", cap_gib: 40 }, NOON + min(1));
   const away2 = claim(L, "ann", { resource: "ann-job", box: "boxa", cap_gib: 12, minutes: 60 }, NOON + min(1));
   check("nor can the same name move to another box", !away.ok && !away2.ok && away2.code === "cap_lowered", JSON.stringify([away, away2]));
   check("and nothing changed", view(L, NOON + min(1)).boxes.boxs.in_use_gib === 40);
+  const said = decide(L, { from: "ann", ...job(30, 60, { approved: "#125" }) }, NOON + min(1));
+  check("with its approval it may be less", said.ok && said.record.cap_gib === 30 && said.record.since === new Date(NOON).toISOString(), JSON.stringify(said));
+  const moved = claim(L, "ann", { ...job(40, 60), box: "boxa", cap_gib: 12, approved: "#125" }, NOON + min(1));
+  check("an approval does not move it to another box", moved.code === "cap_lowered", JSON.stringify(moved));
   check("released first, it may be less", claim(L, "ann", { resource: "ann-job", release: true }, NOON + min(2)).ok && claim(L, "ann", job(30, 60), NOON + min(2)).ok);
   L.budgets = { ...SELF, boxs: { ...SELF.boxs, closed: "storm" } };
   const v = view(L, NOON + min(3)).boxes.boxs;
@@ -353,6 +357,54 @@ const job = (cap_gib, minutes, more = {}) => ({ resource: "ann-job", box: "boxs"
     const d = claim(L, "ann", job(1, 5, { approved: "T1" }), NOON);
     check(`a rule that cannot be read refuses the box: ${label}`, !d.ok && d.code === "bad_budget" && !!view(L, NOON).boxes.boxs.invalid, JSON.stringify(d));
   }
+}
+{
+  // a box without rules of its own: a standing claim is lowered as its builds end, and that stays allowed
+  const off = { "no keys": {}, "keys that switch nothing on": { each: {}, blocked: [], until_released: false } };
+  for (const [label, more] of Object.entries(off)) {
+    const L = newLedger({ boxa: { ...BUDGETS.boxa, ...more }, boxs: SELF.boxs }, { foreman: FOREMAN });
+    const ask = (cap_gib, x = {}) => claim(L, "ann", { resource: "ann-stand", box: "boxa", cap_gib, minutes: 600, ...x }, NOON + min(1));
+    ask(14);
+    check(`${label}: a claim may be lowered, and the sum follows`, ask(5).ok && view(L, NOON + min(1)).boxes.boxa.in_use_gib === 5, JSON.stringify(view(L, NOON + min(1))));
+    check(`${label}: but not moved to another box`, ask(5, { box: "boxs", minutes: 60 }).code === "cap_lowered");
+    check(`${label}: down to nothing is allowed too`, ask(0).ok && view(L, NOON + min(1)).boxes.boxa.in_use_gib === 0);
+    check(`${label}: the roster shows no rule on`, JSON.stringify(view(L, NOON).boxes.boxa.rules) === "{}", JSON.stringify(view(L, NOON).boxes.boxa));
+  }
+  for (const [key, value] of Object.entries({ each: { minutes: 600 }, blocked: ["03:25-05:10"], until_released: true })) {
+    const L = newLedger({ boxa: { ...BUDGETS.boxa, [key]: value } }, { foreman: FOREMAN });
+    claim(L, "ann", { resource: "ann-stand", box: "boxa", cap_gib: 14, minutes: 60 }, NOON);
+    const d = claim(L, "ann", { resource: "ann-stand", box: "boxa", cap_gib: 5, minutes: 60 }, NOON + min(1));
+    check(`${key} alone is a rule: lowering needs an approval`, d.code === "cap_lowered", JSON.stringify(d));
+    check(`${key} alone is on the roster as it stands in the row`, JSON.stringify(view(L, NOON).boxes.boxa.rules) === JSON.stringify({ [key]: value }), JSON.stringify(view(L, NOON).boxes.boxa));
+  }
+  const shut = view(newLedger({ boxs: { ...SELF.boxs, closed: "storm" } }), NOON).boxes.boxs;
+  check("a closed box shows its rules too", shut.closed === "storm" && shut.rules?.until_released === true, JSON.stringify(shut));
+}
+{
+  // a rule under a wrong name would simply be off, and nobody would see it
+  for (const [key, value] of [["blocks", ["03:25-05:10"]], ["untilReleased", true], ["eachs", { minutes: 180 }], ["Blocked", []], ["mem_gb", 80], ["constructor", 1]]) {
+    const L = newLedger({ boxs: { mem_gib: 80, [key]: value } }, { foreman: FOREMAN });
+    const d = claim(L, "ann", job(1, 5, { approved: "T1" }), NOON);
+    check(`a key nobody knows refuses the box and is named: ${key}`, d.code === "bad_budget" && d.reason.includes(`"${key}"`) && !!view(L, NOON).boxes.boxs.invalid?.includes(`"${key}"`), JSON.stringify(d));
+  }
+  const notes = { note: "ask before noon", floor_gib: 6, closed_by: "keeper", closed_at: "2026-10-16T11:00Z", ran_at_close: [] };
+  for (const [key, value] of Object.entries(notes)) {
+    const d = claim(newLedger({ boxs: { ...SELF.boxs, [key]: value } }, { foreman: FOREMAN }), "ann", job(1, 5), NOON);
+    check(`a remark in the row does not shut the box: ${key}`, d.ok, JSON.stringify(d));
+  }
+  const shut = claim(newLedger({ boxs: { closed: "storm", blocks: 1 } }, { foreman: FOREMAN }), "ann", job(1, 5), NOON);
+  check("a closed box says that it is closed, whatever else its row says", shut.code === "box_closed", JSON.stringify(shut));
+}
+{
+  // a daily name nobody released
+  const L = newLedger(SELF, { foreman: FOREMAN });
+  claim(L, "ann", job(4, 60), NOON);
+  const day = claim(L, "ann", job(4, 60), NOON + min(1440));
+  check("a name with no minutes left says: release it first", day.code === "over_limit" && /0 are left/.test(day.reason) && /release it first/.test(day.reason), JSON.stringify(day));
+  const some = claim(L, "ann", job(4, 180), NOON + min(30));
+  check("with minutes left it does not", some.code === "over_limit" && !/release it/.test(some.reason), JSON.stringify(some));
+  const fresh = claim(L, "bob", { resource: "bob-new", box: "boxs", cap_gib: 1, minutes: 181 }, NOON);
+  check("nor on a first claim", fresh.code === "over_limit" && !/release it/.test(fresh.reason), JSON.stringify(fresh));
 }
 
 console.log(fails ? `\n${fails} FAILURE(S)` : "\nALL GREEN — ledger: budgets, leases, limits per claim, refusals, replay.");

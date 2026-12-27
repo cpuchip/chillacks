@@ -54,7 +54,7 @@ The hub sweeps expired leases, then decides, in this order:
 | `not_holder` | a release by someone other than the live holder (HTTP 403, as today) | none |
 | `cap_without_box` | a cap or minutes without a box (malformed; the claimant fixes its call) | none |
 | `unknown_box` | the box has no budget row | the foreman |
-| `bad_budget` | the box's row has no usable `mem_gib` | the foreman |
+| `bad_budget` | the box's row has no usable `mem_gib`, a rule that cannot be read, or a key nobody knows | the foreman |
 | `box_closed` | the box's row is closed (no monitor yet), with the row's reason | the row's route |
 | `cap_required`, `bad_cap` | budgeted, cap missing, not a number, or negative | the row's route |
 | `minutes_required`, `bad_minutes` | budgeted, minutes missing, 0 or less, or over the row's `max_minutes` | the row's route |
@@ -62,7 +62,7 @@ The hub sweeps expired leases, then decides, in this order:
 | `over_limit` | over the row's `each`, without an approval; says how many minutes are left | the foreman |
 | `blocked_time` | reaches into one of the row's `blocked` times, without an approval; says how long would fit | none |
 | `held` | someone else holds a live lease on the resource; carries `held_by`, `since`, `expires` | none |
-| `cap_lowered` | your own lease under this name has more memory, or is on another box | none |
+| `cap_lowered` | your own lease under this name is on another box, or has more memory and the row has one of the limits per claim | none |
 | `over_budget` | live caps on the box + this cap > the budget; carries `in_use_gib`, `asked_gib`, `budget_gib`, `holders` | none |
 
 Otherwise the claim is granted. A **renewal** (the holder claiming again) keeps `since`, sets
@@ -133,11 +133,14 @@ A claim that needs more names its approval: `approved: "#1234"`. It then passes 
 a closed box. The hub does not check the approval; it writes it into the record and onto the roster, where a wrong one can be seen. A
 short renewal keeps it, a full one has to name it again.
 
-On every box, a holder that claims its own name again with less memory, or for another box, is refused (`cap_lowered`): either it is a
-second job under the same name, or the first job's memory would drop out of the sum. And a closed box shows `in_use_gib` while leases
-still count there.
+With any of the three on, a holder that claims its own name again with less memory names its approval or is refused (`cap_lowered`):
+either it is a second job under the same name, or the first job's memory would drop out of the sum. A row without them lets a holder
+lower its claim, as a standing claim does when its builds end. Moving a name to another box is refused on every box: release it first.
+A closed box shows `in_use_gib` while leases still count there.
 
-A row in which one of these rules cannot be read refuses every claim (`bad_budget`), approvals included.
+A row in which one of these rules cannot be read refuses every claim (`bad_budget`), approvals included. So does a row with a key
+nobody knows, and the refusal names the key: `blocks` for `blocked` would otherwise leave the rule off without a word. A remark goes
+under `note`. `GET /roster` shows under `rules` which of the three are on for each box; `{}` means none.
 
 ### Persistence: the archive is the record
 
@@ -189,8 +192,8 @@ the conversation. The portal tails the archive, so the owner sees all of them.
 ### The roster
 
 `GET /roster` keeps `claims: {resource: {by, since}}` (the old shim renders `resource→by`) and adds
-`box`, `cap_gib`, `expires` to each entry, plus `budgets: {box: {budget_gib, in_use_gib, free_gib}
-| {closed}}`.
+`box`, `cap_gib`, `expires` to each entry, plus `budgets: {box: {budget_gib, in_use_gib, free_gib, rules}
+| {closed, rules} | {invalid}}`.
 
 ## 2. The `status` kind
 

@@ -25,6 +25,8 @@
  *   until_released: true          a lease with a cap that ran out keeps counting until it is released:
  *                                 the hub cannot see whether the job has ended
  * A claim that names its approval (`approved`) passes the first two.
+ * With any of the three on, a holder needs an approval to lower its own claim; without them it may, as before.
+ * A key nobody knows makes the row unusable: a rule under a wrong name would be off without a word.
  */
 
 export const OLD_SHAPE_MINUTES = 15;
@@ -82,11 +84,24 @@ function blockedBy(row, from, until) {
   return first;
 }
 
+const RULES = ["each", "blocked", "until_released"];
+/** What a row may carry. The second line is read by nobody here: remarks, and marks a tool leaves when it closes a box. */
+const KEYS = new Set(["mem_gib", "max_minutes", "route", "closed", ...RULES,
+  "note", "floor_gib", "closed_by", "closed_at", "ran_at_close"]);
+
+/** The rules that are on in a row, as they stand in it. An empty list, an empty object and `false` switch nothing on. */
+function rulesOf(row) {
+  const on = (v) => (v && typeof v === "object" ? Object.keys(v).length > 0 : !!v);
+  return Object.fromEntries(RULES.filter((k) => on(row[k])).map((k) => [k, row[k]]));
+}
+
 /** Why a row cannot grant, or null when it can. A row with no usable
  *  mem_gib refuses: `cap > undefined` is false, so it would grant anything. */
 function rowProblem(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return "the row is not an object";
   if (row.closed) return null;
+  const unknown = Object.keys(row).filter((k) => !KEYS.has(k));
+  if (unknown.length) return `it has a key nobody knows: ${unknown.map((k) => JSON.stringify(k)).join(", ")}`;
   if (!Number.isFinite(row.mem_gib) || row.mem_gib < 0)
     return `mem_gib must be a number of GiB, 0 or more (got ${JSON.stringify(row.mem_gib)})`;
   if (row.blocked !== undefined && !(Array.isArray(row.blocked) && row.blocked.every(stretch)))
@@ -159,9 +174,11 @@ export function decide(L, req, now) {
       const each = row.each || {};
       if (cap > each.cap_gib) return refuse("over_limit", `one claim on ${box} gets at most ${each.cap_gib} GiB without an approval (got ${cap})`, L.foreman, { box });
       const ran = heldLive && heldLive.by === from ? (now - Date.parse(heldLive.since)) / 60_000 : 0;
-      if (ran + minutes > each.minutes)
+      if (ran + minutes > each.minutes) {
+        const left = Math.max(0, Math.floor(each.minutes - ran));
         return refuse("over_limit", `one claim on ${box} gets at most ${each.minutes} minutes from its first start without an approval; ` +
-          `${Math.max(0, Math.floor(each.minutes - ran))} are left (got ${minutes})`, L.foreman, { box });
+          `${left} are left (got ${minutes})` + (left ? "" : "; release it first if that job has ended"), L.foreman, { box });
+      }
       const hit = blockedBy(row, now, now + minutes * 60_000);
       if (hit)
         return refuse("blocked_time", `${box} is not lent ${hit.text} UTC; ` + (hit.start > now
@@ -178,9 +195,13 @@ export function decide(L, req, now) {
       expires: heldLive.expires,
     });
 
-  if (heldLive && (heldLive.cap_gib > (cap ?? 0) || (heldLive.cap_gib > 0 && heldLive.box !== box)))
-    return refuse("cap_lowered", `${resource} is yours with ${heldLive.cap_gib} GiB on ${heldLive.box}, and asking again for less or for another box would hide that; ` +
-      `release it first if that job has ended, or give a second job a name of its own`, null);
+  if (heldLive?.cap_gib > 0) {
+    const yours = `${resource} is yours with ${heldLive.cap_gib} GiB on ${heldLive.box}, and asking again for`;
+    const instead = "release it first if that job has ended, or give a second job a name of its own";
+    if (heldLive.box !== box) return refuse("cap_lowered", `${yours} another box would hide that; ${instead}`, null);
+    if (heldLive.cap_gib > cap && !approved && Object.keys(rulesOf(rowFor(L, box))).length)
+      return refuse("cap_lowered", `${yours} less would hide that; ${instead}, or name its approval`, null);
+  }
 
   if (box !== null) {
     const budget = rowFor(L, box).mem_gib;
@@ -268,8 +289,8 @@ export function view(L, now) {
     const problem = rowProblem(row);
     if (problem) { boxes[box] = { invalid: problem }; continue; }
     const use = inUse(L, box, now);
-    if (row.closed) { boxes[box] = { closed: row.closed, ...(use.holders.length ? { in_use_gib: use.gib } : {}) }; continue; }
-    boxes[box] = { budget_gib: row.mem_gib, in_use_gib: use.gib, free_gib: row.mem_gib - use.gib };
+    if (row.closed) { boxes[box] = { closed: row.closed, ...(use.holders.length ? { in_use_gib: use.gib } : {}), rules: rulesOf(row) }; continue; }
+    boxes[box] = { budget_gib: row.mem_gib, in_use_gib: use.gib, free_gib: row.mem_gib - use.gib, rules: rulesOf(row) };
   }
   return { leases, boxes };
 }
