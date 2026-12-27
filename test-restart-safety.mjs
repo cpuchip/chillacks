@@ -648,6 +648,96 @@ try {
     sB3.close();
     await stopHub(hub, "SIGKILL");
   }
+
+  // =========================================================================
+  // E) atomic temp-file + retry rename for channels.json and quiet.json
+  // =========================================================================
+  console.log("\n--- E) atomic writes for channels.json and quiet.json ---");
+  {
+    const hubSrc = fs.readFileSync(path.join(HERE, "hub.mjs"), "utf8");
+    check(
+      "E1: hub.mjs no longer writes channels.json or quiet.json with bare writeFileSync",
+      !/fs\.writeFileSync\(\s*CHANNELS_FILE\b/.test(hubSrc) && !/fs\.writeFileSync\(\s*QUIET_FILE\b/.test(hubSrc),
+    );
+
+    let mod = null;
+    try { mod = await import("./atomic-write.mjs"); } catch {}
+    check("E2 prep: atomic-write.mjs exports writeFileAtomic", typeof mod?.writeFileAtomic === "function");
+
+    if (typeof mod?.writeFileAtomic === "function") {
+      const eDir = path.join(TMP, "secE");
+      fs.mkdirSync(eDir, { recursive: true });
+      const target = path.join(eDir, "quiet.json");
+      fs.writeFileSync(target, '{"initial":1}\n');
+
+      // E2: transient Windows-style EPERM/EBUSY on first 3 renames -> retries and succeeds, 0 .tmp left
+      let attempts = 0;
+      const t0 = Date.now();
+      mod.writeFileAtomic(target, '{"alice":60}\n', {
+        renameSync(src, dst) {
+          attempts++;
+          if (attempts <= 3) {
+            const err = new Error("busy");
+            err.code = attempts === 2 ? "EBUSY" : "EPERM";
+            throw err;
+          }
+          fs.renameSync(src, dst);
+        },
+      });
+      const elapsed = Date.now() - t0;
+      const leftAfterOk = fs.readdirSync(eDir).filter((f) => f.endsWith(".tmp"));
+      check(
+        "E2: transient EPERM/EBUSY retries (~100 ms budget), updates target, leaves 0 .tmp",
+        attempts === 4 && fs.readFileSync(target, "utf8") === '{"alice":60}\n' && leftAfterOk.length === 0 && elapsed >= 50,
+        `attempts=${attempts} elapsed=${elapsed}ms tmp=${leftAfterOk.length}`,
+      );
+
+      // E3: persistent EPERM -> throws, preserves previous target intact, leaves 0 .tmp
+      let permErr = null;
+      try {
+        mod.writeFileAtomic(target, '{"corrupt":true}\n', {
+          renameSync() {
+            const err = new Error("locked");
+            err.code = "EPERM";
+            throw err;
+          },
+        });
+      } catch (e) {
+        permErr = e;
+      }
+      const leftAfterFail = fs.readdirSync(eDir).filter((f) => f.endsWith(".tmp"));
+      check(
+        "E3: persistent EPERM preserves previous target and leaves 0 .tmp",
+        permErr?.code === "EPERM" && fs.readFileSync(target, "utf8") === '{"alice":60}\n' && leftAfterFail.length === 0,
+        `err=${permErr?.code} tmp=${leftAfterFail.length}`,
+      );
+
+      // E4: live hub updates channels.json and quiet.json repeatedly -> valid JSON, 0 .tmp left
+      const kA = makeKey(eDir, "alice");
+      writeProjection(eDir, ROSTER, [kA.record], 1);
+      const port = await freePort();
+      const hub = await startHub({ port, dir: eDir, rosterPubB64: ROSTER.publicKey, extraEnv: { CHILLACKS_LEGACY_TOKENS: "0" } });
+      const aA = createChillacksClientAuth({ hub: hub.url, seat: "alice", keyFile: kA.keyFile, log: () => {} });
+      let badReads = 0;
+      for (let i = 1; i <= 10; i++) {
+        await aA.fetch("/channel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "join", channel: `g${i}` }) });
+        await aA.fetch("/quiet", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seconds: i * 5 }) });
+        try {
+          JSON.parse(fs.readFileSync(path.join(eDir, "channels.json"), "utf8"));
+          JSON.parse(fs.readFileSync(path.join(eDir, "quiet.json"), "utf8"));
+        } catch {
+          badReads++;
+        }
+      }
+      const leftLive = fs.readdirSync(eDir).filter((f) => f.endsWith(".tmp"));
+      check(
+        "E4: live hub channels.json & quiet.json writes stay valid JSON with 0 .tmp files left",
+        badReads === 0 && leftLive.length === 0,
+        `badReads=${badReads} tmp=${leftLive.length}`,
+      );
+      await stopHub(hub, "SIGKILL");
+    }
+  }
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

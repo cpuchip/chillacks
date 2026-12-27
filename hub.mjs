@@ -24,6 +24,7 @@ import { URL } from "node:url";
 import { newLedger, decide, apply, sweep, view } from "./claims.mjs";
 import { REACT_EMOJIS, applyReaction, canSeeMessage } from "./conv.mjs";
 import { inset, oneLine } from "./frame.mjs";
+import { writeFileAtomic } from "./atomic-write.mjs";
 import { PairingStore } from "./pairing/store.mjs";
 import { PairingEngine, ProtocolError } from "./pairing/protocol.mjs";
 import {
@@ -123,7 +124,7 @@ function loadChannels() {
 }
 function saveChannels() {
   try {
-    fs.writeFileSync(
+    writeFileAtomic(
       CHANNELS_FILE,
       JSON.stringify(Object.fromEntries([...channels].map(([c, s]) => [c, [...s]])), null, 2),
     );
@@ -153,7 +154,7 @@ try {
 }
 function saveQuiet() {
   try {
-    fs.writeFileSync(QUIET_FILE, JSON.stringify(Object.fromEntries(quiet), null, 2));
+    writeFileAtomic(QUIET_FILE, JSON.stringify(Object.fromEntries(quiet), null, 2));
   } catch (e) {
     console.error(`[chillacks] quiet.json write failed: ${e.message}`);
   }

@@ -315,6 +315,8 @@ after this one: [`docs/ledger.md`](docs/ledger.md).
   Channel and #all messages are never held. A batch whose seat is away when the
   window closes waits for its next connection, and a restarted hub delivers
   what it held and never delivered ([`docs/ledger.md`](docs/ledger.md) section 3).
+  A hard kill mid-flush favors at-least-once delivery: a held batch may arrive
+  twice on reconnect rather than be lost.
 - **The wake log** (`wakes.jsonl` beside the archive) has one line per delivery
   the hub makes, so wakes are counted, not inferred from the archive.
 
