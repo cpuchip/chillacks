@@ -33,6 +33,7 @@ async function until(cond, what, ms = 15_000) {
 //   [LAST_LOST]    the first message is written down, later ones never are
 //   [DIE_END]      agy dies right after the result, and what it took is never written down (once)
 //   [LATE]         the messages are written down 200 ms after the result
+//   [SAID_FIRST]   agy names the messages in its output 40 ms before it writes them down
 const FAKE = path.join(TMP, "fake-agy.mjs");
 fs.writeFileSync(FAKE, `
 import fs from "node:fs"; import path from "node:path"; import readline from "node:readline"; import { spawnSync } from "node:child_process";
@@ -52,6 +53,7 @@ async function turn(text) {
   const steps = Number(/\\[STEPS (\\d+)\\]/.exec(text)?.[1] || 0), late = []; let first = true;
   for (let i = 0; i <= steps; i++) {
     if (i) await wait(Number(T_STEP || 60));
+    if (i) out({ event: "step_update", step_update: { step_type: i % 2 ? "tool" : "text", state: "DONE" } });
     if (i === 1 && text.includes("[DIE_BUSY]") && once("died")) process.exit(9);
     const r = spawnSync(process.execPath, [T_HOOK], { input: JSON.stringify({ conversationId: conv, transcriptPath: transcript, invocationNum: i }), encoding: "utf8" });
     fs.appendFileSync(path.join(T_DIR, "hooks"), "x");
@@ -59,9 +61,11 @@ async function turn(text) {
     const got = (JSON.parse(r.stdout).injectSteps || []).map((s) => s.userMessage);
     if (!got.length || text.includes("[HOOK_FAILS]")) continue;
     if (text.includes("[DIE_CLAIMED]") && once("died")) process.exit(9);
+    const say = () => { for (const g of got) out({ event: "step_update", step_update: { step_type: "user_input", state: "DONE" } }); };
+    if (text.includes("[SAID_FIRST]")) { say(); await wait(40); }
     for (const g of got) { const held = /\\[(LATE|DIE_END)\\]/.test(text) && !(first && text.includes("[LAST_LOST]")); first = false; if (held) { late.push(g); continue; } write("SYSTEM_SDK", g); note({ how: "mid", text: g }); }
     if (text.includes("[DIE_GOT]") && once("died")) process.exit(9);
-    for (const g of got) out({ event: "step_update", step_update: { step_type: "user_input", state: "DONE" } });
+    if (!text.includes("[SAID_FIRST]")) say();
   }
   if (text.includes("[TAIL]")) await wait(400);
   if (text.includes("[QUOTA]") && model === "one") {
@@ -222,6 +226,23 @@ test("agy writes the message down only after the turn's end: the bridge waits fo
   await until(() => b.seen().length === 6 && !r.busy, "the notice");
   assert.match(b.seen()[5].text, /handed #4 from peer\. /, "the late one belonged to a turn that ended well");
   r.stop();
+});
+
+test("agy names a message before it writes it down: the log has it at the next step, not only at the end", async () => {
+  for (const steps of [3, 4]) { // the next step is a tool once, and something else once
+    const b = bench({ step: 200 }), r = b.make(); r.start();
+    r.enqueue(msg(1, `work [STEPS ${steps}] [SAID_FIRST]`));
+    if (steps === 4) await until(() => b.hooks() === 1, "the first hook");
+    r.enqueue(msg(2, "two"));
+    await until(() => b.seen().length === 2, "the message");
+    await until(() => b.logs.includes("handed over mid-turn: #2 (0 waiting)"), "the log line");
+    assert.equal(r.busy, true, "the turn still runs");
+    assert.ok(!b.logs.some((l) => l.startsWith("turn SUCCESS")), JSON.stringify(b.logs));
+    await until(() => !r.busy, "the end");
+    assert.equal(b.story(), "turn:1 mid:2");
+    assert.deepEqual(b.files(), []);
+    r.stop();
+  }
 });
 
 test("a seat that isn't on the list works as before, and joins without a restart", async () => {

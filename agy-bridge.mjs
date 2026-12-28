@@ -106,6 +106,7 @@ export function createAgyRunner({
   let stopped = false;
   let settling = false; // the turn has ended, and the bridge waits for agy to write a handed-over message down
   let settleTimer = null;
+  let owed = false; // the hook took a message, agy has named one, and the transcript doesn't show it yet
   let handed = []; // messages agy got during the turn that is running
   let retried = false; // the turn that broke off, or a notice about it, is at the head of the queue
   // { text, room: a peer's message, again: sent a second time, n: its number in the inbox while the hook may take it }
@@ -157,6 +158,7 @@ export function createAgyRunner({
   // back, and what it took without a trace in the transcript is sent again.
   function collect(last) {
     const got = [];
+    owed = false;
     for (const e of queue.filter((q) => q.n)) {
       if (last && inbox.takeBack(e.n)) { e.n = null; continue; }
       const state = inbox.look(e.n, e.text);
@@ -167,6 +169,8 @@ export function createAgyRunner({
         log(`#${idOf(e.text)} was offered mid-turn and agy doesn't show it; sending it again`);
         inbox.forget(e.n);
         Object.assign(e, { n: null, again: true, text: AGAIN + e.text });
+      } else if (state === "claimed") {
+        owed = true;
       }
     }
     if (got.length) {
@@ -262,10 +266,10 @@ export function createAgyRunner({
           log(`agy up, conversation ${conversation}${fresh ? " (new)" : " (resumed)"}`);
           pump();
           offerWaiting(); // in a new conversation the first turn is already running
-        } else if (isToolEvent(e)) {
-          turnDidTool = true;
-        } else if (e.event === "step_update" && e.step_update?.step_type === "user_input") {
-          collect(false);
+        } else if (e.event === "step_update" || isToolEvent(e)) {
+          if (isToolEvent(e)) turnDidTool = true;
+          // agy can name a message a moment before it writes it down; then every later step looks again.
+          if (owed || e.step_update?.step_type === "user_input") collect(false);
         } else if (e.event === "result") {
           const r = e.result || {};
           log(`turn ${r.status || "?"} in ${Math.round(r.duration_seconds || 0)} s${r.error ? `: ${String(r.error).slice(0, 200)}` : ""}`);
