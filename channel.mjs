@@ -318,7 +318,8 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
         "`box`, `cap_gib` and `minutes` it also counts your job's memory cap against " +
         "that box's budget, and the hub grants or refuses on the spot. On a " +
         "refusal you get the reason, and for a full box the " +
-        "holders and when each lease ends. release=true frees your own claim. Renew " +
+        "holders and when each lease ends. release=true frees your own claim (whoever " +
+        "keeps the box also frees one that is overdue, after a look at the box). Renew " +
         "by claiming again; the lease then runs from the renewal.",
       inputSchema: {
         type: "object",
@@ -328,6 +329,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           box: { type: "string", description: "The box whose budget this counts against (needs cap_gib and minutes)" },
           cap_gib: { type: "number", description: "The job's memory cap in GiB (its expected peak for a host job); 0 for a card or board" },
           minutes: { type: "number", description: "Expected minutes; the lease ends then unless renewed" },
+          approved: { type: "string", description: "Who approved this job and where (a message or ticket number), if it needs more than the box gives one claim without asking" },
         },
         required: ["resource"],
       },
@@ -415,7 +417,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         .map(([c, m]) => `#${label(c)}[${m.join(",")}]`)
         .join(" ");
       const claims = Object.entries(j.claims || {})
-        .map(([res, c]) => `${oneLine(res).replace(/→/g, "-")}→${c.by}`)
+        .map(([res, c]) => `${oneLine(res).replace(/→/g, "-")}→${c.by}${c.overdue ? " (overdue)" : ""}`)
         .join(" ");
       return {
         content: [
@@ -515,6 +517,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         ...(args.box != null ? { box: args.box } : {}),
         ...(args.cap_gib != null ? { cap_gib: args.cap_gib } : {}),
         ...(args.minutes != null ? { minutes: args.minutes } : {}),
+        ...(args.approved != null ? { approved: args.approved } : {}),
       });
       if (out.released)
         return { content: [{ type: "text", text: `released ${out.released}` }] };
@@ -526,12 +529,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
               text:
                 `CLAIMED ${out.claimed} — ${out.ttl_minutes}-minute lease until ${out.expires}` +
                 (out.box ? ` on ${out.box}, ${out.cap_gib} GiB` : "") +
+                (out.cap_gib ? "" : " (this counts no memory)") +
                 "; release when done",
             },
           ],
         };
       if (out.code === "over_budget") {
-        const who = (out.holders || []).map((h) => `${h.resource} (${h.by}, ${h.cap_gib} GiB, until ${h.expires})`).join("; ");
+        const who = (out.holders || []).map((h) => `${h.resource} (${h.by}, ${h.cap_gib} GiB, ${h.overdue ? "OVERDUE since" : "until"} ${h.expires})`).join("; ");
         return {
           content: [
             { type: "text", text: `REFUSED: ${out.reason}. Holding now: ${who}. Wait for a lease to end or ask for less, then claim again.` },

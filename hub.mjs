@@ -436,7 +436,7 @@ function ledgerRecord(fields, { sync = false } = {}) {
 }
 
 function claimText(r) {
-  return r.box ? `claim ${r.resource} on ${r.box}, ${r.cap_gib} GiB, ${r.minutes} min` : `claim ${r.resource} (${r.minutes} min)`;
+  return r.box ? `claim ${r.resource} on ${r.box}, ${r.cap_gib} GiB, ${r.minutes} min${r.approved ? `, approved: ${r.approved}` : ""}` : `claim ${r.resource} (${r.minutes} min)`;
 }
 
 // --- identity -------------------------------------------------------------
@@ -1565,7 +1565,7 @@ async function route(req, res) {
     sweep(ledger, now);
     const d = decide(
       ledger,
-      { from, resource: p.resource, release: p.release === true, box: p.box, cap_gib: p.cap_gib, minutes: p.minutes },
+      { from, resource: p.resource, release: p.release === true, box: p.box, cap_gib: p.cap_gib, minutes: p.minutes, approved: p.approved },
       now,
     );
     if (!d.ok && d.code === "resource_required") return json(400, { error: d.reason });
@@ -1587,9 +1587,9 @@ async function route(req, res) {
     if (r.kind === "release") {
       // A release that the archive did not take still applies here; that fails
       // safe, since the lease comes back at the next start and refuses more.
-      apply(ledger, ledgerRecord({ from, kind: "release", resource: r.resource, text: `release ${r.resource}` }, { sync: true }).msg);
-      console.error(`[chillacks] ${from} released ${r.resource}`);
-      return json(200, { ok: true, released: r.resource });
+      apply(ledger, ledgerRecord({ from, kind: "release", resource: r.resource, ...(r.of ? { of: r.of } : {}), text: `release ${r.resource}${r.of ? ` of ${r.of}, overdue` : ""}` }, { sync: true }).msg);
+      console.error(`[chillacks] ${from} released ${r.resource}${r.of ? ` of ${r.of}, overdue` : ""}`);
+      return json(200, { ok: true, released: r.resource, ...(r.of ? { of: r.of } : {}) });
     }
     const { at: _at, ...fields } = r;
     const rec = ledgerRecord({ ...fields, text: claimText(r) }, { sync: true });
@@ -1647,7 +1647,7 @@ async function route(req, res) {
       claims: Object.fromEntries(
         Object.entries(v.leases).map(([r, l]) => [
           r,
-          { by: l.by, since: l.since, box: l.box, cap_gib: l.cap_gib, expires: l.expires },
+          { by: l.by, since: l.since, box: l.box, cap_gib: l.cap_gib, expires: l.expires, ...(l.approved ? { approved: l.approved } : {}), ...(l.overdue ? { overdue: true } : {}) },
         ]),
       ),
       budgets: v.boxes,
