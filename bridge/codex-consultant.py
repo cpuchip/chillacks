@@ -260,19 +260,27 @@ def wake_codex(msg: dict) -> tuple[int, str]:
     argv += ["resume", sid, "-"] if sid else ["-"]
     p = subprocess.run(argv, cwd=WORKDIR, capture_output=True, text=True,
                        encoding="utf-8", input=prompt, timeout=900)
+    errors: list[str] = []
     for line in (p.stdout or "").splitlines():
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(ev, dict) and ev.get("type") == "thread.started":
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") in ("error", "turn.failed"):   # with --json the reason is on stdout, stderr stays empty
+            err = ev.get("error") if isinstance(ev.get("error"), dict) else ev
+            why = " ".join(str(err.get("message") or "").split())[:300]
+            if why and why not in errors:
+                errors.append(why)
+        if ev.get("type") == "thread.started":
             tid = ev.get("thread_id") or (ev.get("thread") or {}).get("id")
             if tid:
                 SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
                 SESSION_FILE.write_text(str(tid), encoding="utf-8")
     final = out.read_text(encoding="utf-8").strip() if out.is_file() else ""
     if p.returncode != 0:
-        log(f"! codex rc={p.returncode}: {(p.stderr or '')[-300:]}")
+        log(f"! codex rc={p.returncode}: {' | '.join(errors) or (p.stderr or '').strip()[-300:] or 'no reason given'}")
         if sid:
             SESSION_FILE.unlink(missing_ok=True)   # a dead thread must not wedge every future consult
             log("  cleared stale session id — next consult starts fresh")
